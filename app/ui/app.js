@@ -204,6 +204,7 @@ function docTag(kind) {
 
 async function refresh(force = false) {
   let snap;
+  const askedAt = Date.now();
   try {
     snap = await api("/api/state");
   } catch (err) {
@@ -229,6 +230,8 @@ async function refresh(force = false) {
       state.receipts = await api("/api/receipts?status=pending");
       state.receiptsKey = key;
     }
+    // payments being approved stay drawn approved until FreeAgent answers
+    if (stSettle(askedAt)) force = true;
   } else if (state.view === "emails") {
     await emailsRefresh(force, versionChanged);
   } else if (state.view !== "settings") {

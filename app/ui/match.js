@@ -457,6 +457,96 @@ function saveRebill(el, change) {
 
 function stPayment(url) { return (state.statement?.rows || []).find((t) => t.url === url) || null; }
 
+/** Approving in Bank Feed shows at once: the payment is drawn approved
+ * while FreeAgent does it (a queued job), and put back as it was, with
+ * the error, if it comes back not approved. By payment URL:
+ * { row, was, at, sentAt, receiptId, ok(row, failed) }. */
+const stSending = {};
+
+/** `row` in place of the payment with its URL, the pills' counts kept in step. */
+function stPut(row) {
+  const st = state.statement;
+  const i = (st?.rows || []).findIndex((x) => x.url === row.url);
+  if (i < 0) return;
+  const from = stKind(st.rows[i]), to = stKind(row);
+  if (st.shown && from !== to) { st.shown[from] = Math.max(0, (st.shown[from] || 0) - 1); st.shown[to] = (st.shown[to] || 0) + 1; }
+  st.rows[i] = row;
+}
+
+/** Send `body` to `path` for the payment at `url`, showing it as `patch`
+ * straight away. `ok(row, failed)`: whether the payment as reloaded once
+ * the job is done (null: not on this page) shows it worked; `failed`: the
+ * last FreeAgent job since the click failed. */
+function stOptimistic(url, path, body, patch, ok) {
+  const t = stPayment(url);
+  if (!t || stSending[url]) return t ? undefined : act(() => api(path, { method: "POST", body }));
+  const row = { ...t, ...patch, sending: patch.sending || "Saving to FreeAgent…" };
+  stSending[url] = { row, was: t, at: Date.now(), sentAt: null, receiptId: patch.receipt?.id ?? null, ok };
+  stPut(row);
+  render();
+  api(path, { method: "POST", body }).then(
+    () => { if (stSending[url]) stSending[url].sentAt = Date.now(); },
+    (err) => {
+      delete stSending[url];
+      stPut(t);
+      stNotApproved(t, err.message);
+      render();
+    }).finally(() => refresh(true));
+}
+
+function stNotApproved(t, why) {
+  why = String(why || "").trim().replace(/^Not approved:\s*/i, "") || "FreeAgent didn't approve it.";
+  if (!/[.!?]$/.test(why)) why += ".";
+  toast(`<b>${esc(t.description)} ${esc(money(Math.abs(t.amount), "GBP"))} wasn't approved.</b> ${esc(why)} It's back as it was.`, 10000);
+}
+
+/** After each refresh: payments still being sent stay drawn approved; one
+ * whose job is done shows what came back, with the error if it didn't
+ * work. `askedAt`: when this refresh asked for the state, so an answer
+ * from before the request was taken can't end it early. True if any ended. */
+function stSettle(askedAt) {
+  let ended = false;
+  for (const [url, p] of Object.entries(stSending)) {
+    const running = !p.sentAt || askedAt < p.sentAt || state.snap.queued.includes(`file:${url}`);
+    if (running) { stPut(p.row); continue; }
+    delete stSending[url];
+    ended = true;
+    const out = state.snap.outcome;
+    const failed = Boolean(out && out.kind === "file" && !out.ok && Date.parse(out.finished_at) >= p.at - 1000);
+    const now = stPayment(url);
+    const stale = Boolean(now?.sending);    // not reloaded since: only the outcome says how it went
+    if (stale) state.receiptsKey = "";      // …and the next refresh reloads it
+    if (p.ok(stale ? null : now, failed)) {
+      if (stale) stPut({ ...now, sending: null });
+      continue;
+    }
+    if (stale) stPut(p.was);                // drawn as it was until then
+    if (failed) state.shownOutcome = out.finished_at;        // said here, not twice
+    stNotApproved(p.was, failed ? out.message : "");
+  }
+  // a file being linked isn't offered as one still to link
+  const linking = new Set(Object.values(stSending).map((p) => p.receiptId).filter((x) => x != null));
+  if (linking.size) state.receipts = (state.receipts || []).filter((r) => !linking.has(r.id));
+  return ended;
+}
+
+/** "Approve" on a payment: with its receipt (`id`), or none. `changes`:
+ * an approved payment's changes sent to FreeAgent. */
+function stApprove(url, id, changes = false) {
+  const t = stPayment(url);
+  const body = { url, receipt_id: id };
+  if (changes) return stOptimistic(url, "/api/statement/approve", body,
+    { sending: "Saving your changes to FreeAgent…" }, (row, failed) => !failed);
+  if (id == null) return stOptimistic(url, "/api/statement/approve", body,
+    { status: "approved", approved: true }, (row, failed) => (row ? stKind(row) === "done" : !failed));
+  const r = findReceipt(id);
+  const receipt = t?.receipt?.id === id ? t.receipt : r
+    ? { id, vendor: r.supplier, date: r.purchased_on, is_image: r.is_image, page_count: r.page_count, source: r.source, tidy: r.tidy }
+    : { id, vendor: "", date: null };
+  return stOptimistic(url, "/api/statement/approve", body,
+    { status: "filed", approved: true, receipt }, (row, failed) => (row ? row.status === "filed" : !failed));
+}
+
 function savePayment(url, changes) {
   return act(() => api("/api/statement/payment", { method: "POST", body: { url, changes } }));
 }
@@ -1495,6 +1585,14 @@ function panelHtml(t) {
       <div class="muted">${esc(accountName())} · ${esc(longDate(t.date))}</div></div>
       <span class="amt">${t.amount > 0 ? "+" : "−"}${esc(money(Math.abs(t.amount), "GBP"))}</span>
       <button class="link" data-action="st-close" aria-label="Close">✕</button></div>`;
+  if (t.sending) {
+    // drawn approved while it's sent (stOptimistic): nothing to press yet
+    const what = t.status === "filed" ? `Approved and linked to the ${esc(t.receipt?.vendor || "")} receipt`
+      : t.status === "not_needed" ? "No receipt needed" : "Approved";
+    return `${head}<div class="st-pbody">
+      <div class="m-wait"><div class="t">${what}</div><div class="b">${esc(t.sending)}</div></div>
+      ${t.receipt?.page_count != null ? docFigure(filedFile(t)) : ""}</div>`;
+  }
   if (t.status === "filed") {
     return `${head}<div class="st-pbody">
       <div class="m-wait"><div class="t">${t.approved ? "Approved and linked" : "Linked"} to the ${esc(t.receipt?.vendor || "")} receipt</div><div class="b">Saved to FreeAgent${t.approved ? " and approved there" : ""}.</div></div>
@@ -2027,8 +2125,7 @@ document.addEventListener("click", async (e) => {
     }
     case "st-approve":
       if (!id && !target.dataset.changes && !confirm("Approve without a receipt?")) return;
-      return act(() => api("/api/statement/approve", { method: "POST",
-        body: { url: target.dataset.url, receipt_id: id } }));
+      return stApprove(target.dataset.url, id, Boolean(target.dataset.changes));
     case "st-remove-explanation":
       if (!confirm("Remove FreeAgent's explanation? The payment becomes unexplained.")) return;
       return act(() => api("/api/statement/remove-explanation", { method: "POST", body: { url: target.dataset.url } }));
@@ -2070,7 +2167,8 @@ document.addEventListener("click", async (e) => {
     }
     case "st-none":
       if (!confirm("Approve without a receipt?")) return;
-      return act(() => api("/api/statement/no-receipt", { method: "POST", body: { url: target.dataset.url, reason: "No receipt needed" } }));
+      return stOptimistic(target.dataset.url, "/api/statement/no-receipt", { url: target.dataset.url, reason: "No receipt needed" },
+        { status: "not_needed", detail: "No receipt needed", sending: "Saving…" }, (row, failed) => (row ? stKind(row) === "done" : true));
     case "st-explain":
       return act(async () => {
         await api("/api/statement/explain", { method: "POST", body: { url: target.dataset.url } });
@@ -2381,7 +2479,7 @@ document.addEventListener("keydown", (e) => {
     const r = t && suggestedFile(t);
     if (e.key === "Enter" && r && !approveBlocker(r) && (state.snap.freeagent || {}).connected) {
       e.preventDefault();
-      act(() => api("/api/statement/approve", { method: "POST", body: { url: t.url, receipt_id: r.id } }));
+      stApprove(t.url, r.id);
     }
     return;
   }
