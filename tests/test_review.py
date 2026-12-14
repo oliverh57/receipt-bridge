@@ -991,6 +991,41 @@ def test_use_this_on_an_undated_photo_links_it() -> None:
         assert service.db.get_receipt(rid)["purchased_on"] == "2026-03-05"
 
 
+def test_use_this_on_a_photo_with_no_total_links_it() -> None:
+    """"Use this" did nothing on a photo whose total wasn't read: the match
+    needs one. It borrows the payment's amount (and currency), flagged to
+    check, and gives them back on undo. A total you typed stays."""
+    import json as _json
+    service, _flagged, tmp = make()
+    with tmp:
+        connected(service, Path(tmp.name))
+        rid = service.db.insert_receipt({
+            "watcher_id": "photo", "source": "photo", "source_id": "p1", "vendor": "Sainsbury's",
+            "purchased_on": "2026-03-06", "paid_by": "business", "pdf_path": __file__,
+            "extra_json": {"flags": ["Total couldn't be read. Type it in from the photo."]}})
+        flags = lambda: _json.loads(service.db.get_receipt(rid)["extra_json"])["flags"]
+        status = lambda: {r["url"]: r["status"] for r in service.statement(None, "2026-03")["rows"]}
+
+        service.set_payment(rid, "tx/2")                          # £9.00 on 6 March
+        row = service.db.get_receipt(rid)
+        assert (row["total"], row["currency"]) == (9.0, "GBP")
+        assert status()["tx/2"] == "in_match"
+        assert not any("couldn't be read" in f for f in flags()) and any("payment you chose" in f for f in flags())
+
+        service.set_payment(rid, "tx/3")                          # changed your mind
+        assert service.db.get_receipt(rid)["total"] == -float(
+            next(t["amount"] for t in service.db.bank_transactions(service._freeagent_accounts()) if t["url"] == "tx/3"))
+
+        service.set_payment(rid, None)                            # back to automatic
+        row = service.db.get_receipt(rid)
+        assert (row["total"], row["currency"]) == (None, None)
+        assert any("couldn't be read" in f for f in flags()) and not any("payment you chose" in f for f in flags())
+
+        service.set_receipt_fields(rid, {"total": 8.5})           # a total you typed stays
+        service.set_payment(rid, "tx/2")
+        assert service.db.get_receipt(rid)["total"] == 8.5
+
+
 def test_a_payment_naming_the_guessed_supplier_confirms_it() -> None:
     """The Mac guessed "Sainsbury's"; the payment you chose says SAINSBURY'S.
     That settles "Check supplier", which otherwise kept Link hidden."""

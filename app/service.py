@@ -68,6 +68,9 @@ FLAG_WORDS = {
 # An undated receipt's date, borrowed from the payment you chose for it.
 # Contains "Date", so typing the date in clears it (FLAG_WORDS).
 DATE_FROM_PAYMENT = "Date taken from the payment you chose. Check it against the receipt."
+# The same for a receipt whose total couldn't be read. Contains "Total", so
+# typing the total in clears it; review shows it as "Check the total".
+TOTAL_FROM_PAYMENT = "Total taken from the payment you chose. Check it against the receipt."
 INBOX_WARN_BYTES = 500 * 1024 * 1024   # warn if this much is stuck in the inbox
 FREEAGENT_SYNC_SECONDS = 3600      # re-read FreeAgent hourly while connected
 FREEAGENT_RETRY_SECONDS = 120      # sooner while it couldn't be reached
@@ -1552,6 +1555,27 @@ class ReceiptService:
         elif t is None and borrowed:
             flags = [f for f in flags if f != DATE_FROM_PAYMENT] + extra.pop("no_date_flags", [])
             changes["purchased_on"] = None
+        # A receipt with no total can't be matched either, so "Use this" on a
+        # photo whose total wasn't read did nothing. It takes the payment's
+        # amount (and its account's currency, if it had none), flagged to
+        # check, and gives them back as the date does. A total you typed
+        # clears the flag, so it's never touched again.
+        borrowed = TOTAL_FROM_PAYMENT in flags
+        if t is not None and (borrowed or row["total"] is None):
+            if not borrowed:
+                extra["no_total_flags"] = [f for f in flags if f.startswith("Total couldn't be read")]
+                flags = [f for f in flags if f not in extra["no_total_flags"]] + [TOTAL_FROM_PAYMENT]
+                if not row["currency"]:
+                    extra["currency_from_payment"] = True
+            changes["total"] = round(-float(t["amount"]), 2)
+            if extra.get("currency_from_payment"):
+                accounts = {a["url"]: a for a in self._freeagent_reference().get("bank_accounts", [])}
+                changes["currency"] = accounts.get(t["bank_account"], {}).get("currency", "GBP")
+        elif t is None and borrowed:
+            flags = [f for f in flags if f != TOTAL_FROM_PAYMENT] + extra.pop("no_total_flags", [])
+            changes["total"] = None
+            if extra.pop("currency_from_payment", None):
+                changes["currency"] = None
         # A supplier name the Mac guessed is confirmed when the payment you
         # chose names it on the statement ("SAINSBURY'S // CARD_PURCHASE").
         # Another payment, or none, puts the doubt back, unless you've since
