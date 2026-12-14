@@ -100,8 +100,14 @@ New versions arrive inside the app (**Update now**).
    can: correct and file receipts, explain and approve payments, undo.
    **Add to Claude Desktop** sets Claude Desktop up (then quit and reopen
    it); for Claude Code, copy the command shown there into Terminal. Claude
-   opens Receipt Bridge when it needs it. Claude Desktop also offers two
-   ready-made prompts: *audit_period* and *vat_check*.
+   opens Receipt Bridge when it needs it. When the Mac wasn't sure of a
+   receipt (no total, several totals, a guessed supplier), Claude is told
+   so and looks at the photo or PDF itself. For tax it reads your returns
+   from FreeAgent (self assessment, VAT with its box figures, or a
+   company's corporation tax and final accounts), what's due when, and a
+   year's figures: profit, every category's total, capital assets, the
+   balance sheet. Claude Desktop also offers ready-made prompts:
+   *check_unsure_receipts*, *tax_review*, *audit_period* and *vat_check*.
 
 **Settings → About** (also the app menu's *About Receipt Bridge*) shows the
 version, whether the licence file is installed, where your data is kept, the

@@ -33,6 +33,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode
@@ -62,9 +63,11 @@ MAX_TEXT = 60_000          # characters of JSON or text in one answer
 IMAGE_EDGE = 1568          # longest side of a picture sent to Claude (its own limit)
 
 INSTRUCTIONS = """\
-Receipt Bridge is the user's bookkeeping helper for a UK limited company on \
-FreeAgent. It collects receipts (iPhone photos and Gmail), reads them on this \
-Mac, matches each to a bank payment in FreeAgent and files it there.
+Receipt Bridge is the user's bookkeeping helper for a UK business on \
+FreeAgent (a sole trader or a limited company: get_overview says which; tax \
+works very differently for each). It collects receipts (iPhone photos and \
+Gmail), reads them on this Mac, matches each to a bank payment in FreeAgent \
+and files it there.
 
 Words: a *receipt* (id: a number) is a document in the app. A *payment* is a \
 FreeAgent bank transaction (id: its FreeAgent URL). *Filing* links a receipt \
@@ -76,11 +79,19 @@ Working well:
 - Start with get_overview. Use get_statement for "what's missing / not \
 explained", list_receipts / get_receipt for the receipts themselves.
 - For what a receipt says, call get_receipt_text first: the text already read \
-on this Mac, free and quick. Only call get_receipt_image when the text is \
-missing, garbled, or you need to see it (a handwritten tip, a stamp, a \
-dispute about a figure).
-- freeagent_get reads anything else in FreeAgent (profit and loss, invoices, \
-bills, VAT returns, journals, the trial balance) and never changes it.
+on this Mac, free and quick. When it comes back with `unsure` (the Mac \
+doubted the total, date, supplier or VAT), or the text is missing or garbled, \
+look at the receipt with get_receipt_image and decide from the picture. \
+list_unsure_receipts lists every receipt the Mac wasn't sure about. With the \
+user's go-ahead, update_receipt fixes what you found (and `checked: true` \
+settles the doubts).
+- Tax: get_tax_returns for returns, what's due and when (self assessment, \
+VAT with its box figures, corporation tax and final accounts for a company); \
+get_tax_year for a year's figures (profit, every category's total, capital \
+assets, balance sheet, VAT, payroll). freeagent_get reads anything else in \
+FreeAgent and never changes it. You aren't the user's accountant: give \
+reasoning and figures, say what to confirm with them, and don't present \
+estimates as FreeAgent's figures.
 - Amounts are in the receipt's currency; payments are in the bank account's \
 (GBP). Money out is negative on the statement.
 - Changes (filing, explaining, editing a receipt) are real accounting entries \
@@ -390,14 +401,79 @@ async def _receipt(server: "McpServer", receipt_id: int) -> dict[str, Any]:
     raise ToolError(f"There's no receipt {receipt_id}")
 
 
+# FreeAgent, read live ---------------------------------------------------------
+
+COMPANY_TTL = 3600          # the business's type and years hardly change
+
+
+async def _fa(server: "McpServer", path: str, params: dict[str, Any] | None = None) -> Any:
+    """One FreeAgent GET, off the event loop. ToolError when it can't be had."""
+    from .freeagent import FreeAgentError
+    client = server.service._freeagent()
+    if client is None or not client.connected:
+        raise ToolError("FreeAgent isn't connected (Receipt Bridge → Settings → FreeAgent)")
+    try:
+        response = await asyncio.to_thread(client.get, path, params)
+    except FreeAgentError as exc:
+        raise ToolError(str(exc)) from exc
+    return response.json() if response.content else {}
+
+
+async def _fa_or_note(server: "McpServer", notes: list[str], label: str, path: str,
+                      params: dict[str, Any] | None = None) -> Any:
+    """The same, but a section FreeAgent won't give is noted, not fatal."""
+    try:
+        return await _fa(server, path, params)
+    except ToolError as exc:
+        notes.append(f"{label}: {exc}")
+        return None
+
+
+async def _company(server: "McpServer") -> dict[str, Any]:
+    cached = getattr(server, "_company_cache", None)
+    now = asyncio.get_running_loop().time()
+    if cached and now - cached[0] < COMPANY_TTL:
+        return cached[1]
+    company = (await _fa(server, "company")).get("company") or {}
+    server._company_cache = (now, company)
+    return company
+
+
+BUSINESS_TYPES = {"UkSoleTrader": "sole trader", "UkLimitedCompany": "limited company",
+                  "UkPartnership": "partnership", "UkLimitedLiabilityPartnership": "LLP"}
+
+
+def _business(company: dict[str, Any]) -> dict[str, Any]:
+    kind = company.get("type") or ""
+    return _compact({
+        "name": company.get("name"), "type": BUSINESS_TYPES.get(kind, kind),
+        "business_category": company.get("business_category"),
+        "started": company.get("trading_start_date") or company.get("company_start_date"),
+        "accounting_years": company.get("annual_accounting_periods"),
+        "vat": {"status": company.get("sales_tax_registration_status"),
+                "registered_from": company.get("sales_tax_effective_date"),
+                "basis": company.get("initial_vat_basis"),
+                "flat_rate_at_start": company.get("initially_on_frs"),
+                "rates": company.get("sales_tax_rates")} if company.get("sales_tax_registration_status") else None,
+        "cis": company.get("cis_enabled") or None,
+    })
+
+
 @tool("get_overview",
-      "Where things stand: how many receipts need attention, FreeAgent's connection, company and VAT "
-      "registration, the bank accounts in use, the last sync, Gmail accounts, and any job running now. "
-      "Start here.", read_only=True)
+      "Where things stand: the business (sole trader or limited company, its accounting years, VAT), "
+      "how many receipts need attention, FreeAgent's connection, the bank accounts in use, the last sync, "
+      "Gmail accounts, and any job running now. Start here.", read_only=True)
 async def _overview(server: "McpServer", args: dict[str, Any]) -> Any:
     s = await server.api.call("GET", "/api/state")
     fa = s.get("freeagent") or {}
+    business = None
+    if fa.get("connected"):
+        try:
+            business = _business(await _company(server))
+        except ToolError:
+            business = None
     return _compact({
+        "business": business,
         "counts": s.get("counts"), "pending_totals": (s.get("totals") or {}).get("pending"),
         "freeagent": {
             "connected": fa.get("connected"), "environment": fa.get("environment"), "error": fa.get("error"),
@@ -470,10 +546,33 @@ def _pdf_text(path: Path, pages: int = 20) -> tuple[str, int]:
     return "\n".join(parts), len(reader.pages)
 
 
+def _doubts(r: dict[str, Any]) -> list[str]:
+    """What the Mac wasn't sure of in a receipt (the API's view of it)."""
+    out: list[str] = []
+    for item in [*(r.get("issues") or []), *(r.get("flags") or [])]:
+        out.append(str(item))
+    said = " ".join(out).lower()
+    if r.get("total") is None and "total" not in said:
+        out.append("No total read")
+    elif r.get("total") is not None and r.get("total_status") in ("unconfirmed", "missing") and "total" not in said:
+        out.append(f"Total {r['total_status']}")
+    if not r.get("date") and "date" not in said:
+        out.append("No date read")
+    if (r.get("ai_guess") or {}).get("supplier") and "supplier" not in said:
+        out.append("Supplier name guessed")
+    seen: set[str] = set()
+    return [d for d in out if not (d in seen or seen.add(d))]
+
+
+LOOK = ("The Mac wasn't sure of this one: look at it with get_receipt_image and decide from the picture. "
+        "With the user's go-ahead, update_receipt sets what you found (checked: true settles the doubts).")
+
+
 @tool("get_receipt_text",
       "The receipt's text as already read on this Mac: the lines Apple's on-device text recognition "
       "found in a photo, or the text inside a PDF / printed email, plus what was picked out of it (VAT "
-      "lines, candidate totals, card, reference). Quick and free: use this before get_receipt_image.",
+      "lines, candidate totals, card, reference). Quick and free: use this before get_receipt_image. "
+      "`unsure` lists what the Mac doubted: then look at the picture.",
       {"id": _ID}, ["id"], read_only=True)
 async def _receipt_text(server: "McpServer", args: dict[str, Any]) -> Any:
     row = server.service.db.get_receipt(int(args["id"]))
@@ -502,6 +601,13 @@ async def _receipt_text(server: "McpServer", args: dict[str, Any]) -> Any:
             out["text_from_pdf"] = text if text.strip(" -\n0123456789page") else "(no text layer: a scan; use get_receipt_image)"
         except Exception as exc:
             out["text_from_pdf"] = f"(couldn't read the PDF: {exc})"
+    try:
+        unsure = _doubts(await _receipt(server, int(args["id"])))
+    except ToolError:
+        unsure = []
+    if unsure:
+        out["unsure"] = unsure
+        out["advice"] = LOOK
     if not out.get("text_from_photo") and not out.get("text_from_pdf"):
         out["note"] = "No text was kept for this one: use get_receipt_image to see it."
     return _compact(out)
@@ -520,10 +626,29 @@ def _shrink(path: Path) -> tuple[bytes, str]:
     return path.read_bytes(), mime
 
 
+def _draw_pages(service: Any, receipt_id: int, pdf: Path) -> int:
+    """A PDF's pages as pictures, drawn by the app's own reader into the
+    folder the window uses (data/pages/<id>/). Returns how many."""
+    from .receipt_reader import ReaderError, read_file
+    folder = service.config.data_dir / "pages" / str(int(receipt_id))
+    try:
+        reading = read_file(pdf, service.config.data_dir, pages_out=folder)
+    except (ReaderError, OSError) as exc:
+        log.info("pages for receipt %s: %s", receipt_id, exc)
+        return 0
+    return len(reading.page_images)
+
+
+def _pages_drawn(service: Any, receipt_id: int) -> int:
+    folder = service.config.data_dir / "pages" / str(int(receipt_id))
+    return len(list(folder.glob("page-*.jpg"))) if folder.is_dir() else 0
+
+
 @tool("get_receipt_image",
-      "The receipt itself, as a picture: the photo (as tidied for filing, or `original: true` for it "
-      "exactly as taken), or one page of a PDF. Costs more than get_receipt_text: use it when the text "
-      "isn't enough.",
+      "The receipt itself, as a picture, for when the text isn't enough or the Mac wasn't sure "
+      "(get_receipt_text's `unsure`): a misread supplier, a total among several, a tip or service "
+      "charge, a handwritten note, a VAT number. The photo (as tidied for filing, or `original: true` "
+      "exactly as taken, which helps when tidying cut something off), or one page of a PDF.",
       {"id": _ID, "page": {"type": "integer", "minimum": 1, "description": "PDF page, from 1 (default 1)"},
        "original": {"type": "boolean", "description": "A photo exactly as it arrived, before tidying"}},
       ["id"], read_only=True)
@@ -540,15 +665,42 @@ async def _receipt_image(server: "McpServer", args: dict[str, Any]) -> Any:
         data, mime = await asyncio.to_thread(_shrink, path)
         return Image(data, mime, f"Receipt {receipt_id}" + (" (original photo)" if args.get("original") else ""))
     rendered = service.page_image(receipt_id, page)
+    if rendered is None:
+        await asyncio.to_thread(_draw_pages, service, receipt_id, path)
+        rendered = service.page_image(receipt_id, page)
+    pages = _pages_drawn(service, receipt_id)
     if rendered is not None:
         data, mime = await asyncio.to_thread(_shrink, rendered)
-        row = service.db.get_receipt(receipt_id)
-        pages = service._page_count(row)
         return Image(data, mime, f"Receipt {receipt_id}, page {page}" + (f" of {pages}" if pages else ""))
-    if page != 1:
-        raise ToolError(f"Page {page} hasn't been drawn yet; here only the whole PDF is available (page 1)")
+    if pages and page > pages:
+        raise ToolError(f"It has {pages} page{'s' if pages != 1 else ''}")
+    if page == 1:
+        data, mime = await asyncio.to_thread(_shrink, path)     # sips draws a PDF's first page
+        if mime == "image/jpeg":
+            return Image(data, mime, f"Receipt {receipt_id}, page 1")
     return Blob(path.read_bytes(), "application/pdf", f"receipt-bridge://receipts/{receipt_id}/document.pdf",
-                f"Receipt {receipt_id} (the PDF itself: no page pictures have been drawn for it yet)")
+                f"Receipt {receipt_id} (the PDF itself: its pages couldn't be drawn as pictures)")
+
+
+@tool("list_unsure_receipts",
+      "Receipts the Mac wasn't sure about, each with what it doubted (no total, several totals, a "
+      "guessed supplier, no date, a possible duplicate…). Work through them: get_receipt_text, then "
+      "get_receipt_image to settle it from the picture, then (with the user's go-ahead) update_receipt. "
+      "`status`: pending (default) or all, to audit filed ones too.",
+      {"status": _s("pending or all", enum=["pending", "all"]),
+       "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"}},
+      read_only=True)
+async def _unsure(server: "McpServer", args: dict[str, Any]) -> Any:
+    rows = await _receipts(server, STATUSES[args.get("status") or "pending"])
+    found = []
+    for r in sorted(rows, key=lambda r: ((r.get("date") or ""), r["id"]), reverse=True):
+        doubts = _doubts(r)
+        if doubts:
+            found.append(_compact({"id": r["id"], "supplier": r.get("supplier"), "date": r.get("date"),
+                                   "total": r.get("total"), "currency": r.get("currency"),
+                                   "status": r.get("status"), "source": r.get("source"), "unsure": doubts}))
+    limit = int(args.get("limit") or 50)
+    return {"count": len(found), "receipts": found[:limit]}
 
 
 # statement -------------------------------------------------------------------
@@ -664,6 +816,265 @@ async def _freeagent_get(server: "McpServer", args: dict[str, Any]) -> Any:
         return await asyncio.to_thread(fetch)
     except FreeAgentError as exc:
         raise ToolError(str(exc)) from exc
+
+
+# tax -------------------------------------------------------------------------
+
+TAX_KINDS = ("self_assessment", "vat", "corporation_tax", "final_accounts")
+# who files a self assessment return through FreeAgent
+SA_ROLES = ("Owner", "Director", "Partner")
+
+
+def _is_company(company: dict[str, Any]) -> bool:
+    return company.get("type") in ("UkLimitedCompany",)
+
+
+def _people(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Owners, directors and partners: no NI numbers, tax references or emails."""
+    return [{"url": u["url"], "id": u["url"].rstrip("/").rsplit("/", 1)[-1],
+             "name": f"{u.get('first_name', '')} {u.get('last_name', '')}".strip(), "role": u.get("role")}
+            for u in users if u.get("role") in SA_ROLES]
+
+
+async def _vat_with_boxes(server: "McpServer", notes: list[str], returns: list[dict[str, Any]],
+                          which: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
+    """VAT returns, the chosen ones fetched singly for their box-by-box breakdown."""
+    async def one(r: dict[str, Any]) -> dict[str, Any]:
+        if not which(r):
+            return r
+        full = await _fa_or_note(server, notes, f"VAT return {r.get('period_ends_on')}",
+                                 f"vat_returns/{r['period_ends_on']}")
+        return (full or {}).get("vat_return") or r
+    return list(await asyncio.gather(*(one(r) for r in returns)))
+
+
+@tool("get_tax_returns",
+      "The business's tax returns in FreeAgent and what's due: for a sole trader (or partner) each "
+      "self assessment return with its payments on account and balancing payment; VAT returns with "
+      "their box 1–9 figures; for a limited company, corporation tax returns and final accounts "
+      "(directors' self assessment too). Each with filing and payment status and due dates, plus "
+      "FreeAgent's tax timeline of what's coming up. `kind` narrows it; `period_ends_on` (YYYY-MM-DD, a "
+      "return's period end) gets one return. FreeAgent's own figures: say so when you estimate beyond them.",
+      {"kind": _s("all (default), self_assessment, vat, corporation_tax or final_accounts",
+                  enum=["all", *TAX_KINDS]),
+       "period_ends_on": _DATE},
+      read_only=True)
+async def _tax_returns(server: "McpServer", args: dict[str, Any]) -> Any:
+    company = await _company(server)
+    kind = args.get("kind") or "all"
+    end = args.get("period_ends_on") or ""
+    if end and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end):
+        raise ToolError("period_ends_on is a date, YYYY-MM-DD")
+    company_kinds = ("corporation_tax", "final_accounts")
+    if kind in company_kinds and not _is_company(company):
+        raise ToolError(f"This business is a {_business(company).get('type')}: FreeAgent only has "
+                        f"{kind.replace('_', ' ')} for limited companies.")
+    wanted = [k for k in TAX_KINDS if kind in ("all", k)
+              and (k not in company_kinds or _is_company(company))
+              and (k != "vat" or company.get("sales_tax_registration_status") == "Registered" or kind == "vat")]
+    notes: list[str] = []
+    out: dict[str, Any] = {"business": _business(company)}
+    tail = f"/{end}" if end else ""
+
+    async def timeline() -> None:
+        if not end:
+            data = await _fa_or_note(server, notes, "Tax timeline", "company/tax_timeline")
+            out["coming_up"] = (data or {}).get("timeline_items")
+
+    async def self_assessment() -> None:
+        users = await _fa_or_note(server, notes, "People", "users")
+        found = []
+        for person in _people((users or {}).get("users") or []):
+            data = await _fa_or_note(server, notes, f"Self assessment for {person['name']}",
+                                     f"users/{person['id']}/self_assessment_returns{tail}")
+            if data is not None:
+                returns = data.get("self_assessment_returns") or [data.get("self_assessment_return")]
+                found.append({"person": person["name"], "role": person["role"], "returns": [r for r in returns if r]})
+        out["self_assessment"] = found
+
+    async def vat() -> None:
+        data = await _fa_or_note(server, notes, "VAT returns", f"vat_returns{tail}")
+        if data is None:
+            return
+        if end:
+            out["vat"] = [data.get("vat_return")]
+            return
+        returns = data.get("vat_returns") or []
+        # the box figures for the returns that matter now: not filed yet, and the last filed
+        filed = [r for r in returns if r.get("filing_status") in ("filed", "marked_as_filed")]
+        last = filed[-1]["period_ends_on"] if filed else None
+        out["vat"] = await _vat_with_boxes(server, notes, returns,
+                                           lambda r: r.get("filing_status") not in ("filed", "marked_as_filed")
+                                           or r["period_ends_on"] == last)
+
+    async def corporation_tax() -> None:
+        data = await _fa_or_note(server, notes, "Corporation tax", f"corporation_tax_returns{tail}")
+        if data is not None:
+            out["corporation_tax"] = data.get("corporation_tax_returns") or [data.get("corporation_tax_return")]
+
+    async def final_accounts() -> None:
+        data = await _fa_or_note(server, notes, "Final accounts", f"final_accounts_reports{tail}")
+        if data is not None:
+            out["final_accounts"] = data.get("final_accounts_reports") or [data.get("final_accounts_report")]
+
+    jobs = {"self_assessment": self_assessment, "vat": vat, "corporation_tax": corporation_tax,
+            "final_accounts": final_accounts}
+    await asyncio.gather(timeline(), *(jobs[k]() for k in wanted))
+    if notes:
+        out["not_available"] = notes
+    return _compact(out)
+
+
+def _year(company: dict[str, Any], asked: str) -> dict[str, str]:
+    """The accounting year asked for: "2026/27", a date inside it, "last", or (default) this one."""
+    years = sorted(company.get("annual_accounting_periods") or [], key=lambda p: p["starts_on"])
+    if not years:
+        raise ToolError("FreeAgent doesn't list this business's accounting years yet")
+    today = date.today().isoformat()
+    asked = (asked or "").strip().lower()
+    current = next((p for p in years if p["starts_on"] <= today <= p["ends_on"]), years[-1])
+    if asked in ("", "current", "this"):
+        return current
+    if asked in ("last", "previous"):
+        i = years.index(current)
+        if i == 0:
+            raise ToolError("There's no year before this one in FreeAgent")
+        return years[i - 1]
+    m = re.fullmatch(r"(\d{4})\s*[/-]\s*(\d{2}|\d{4})", asked)
+    if m:
+        found = [p for p in years if p["starts_on"][:4] == m.group(1)]
+        if found:
+            return found[0]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", asked):
+        found = [p for p in years if p["starts_on"] <= asked <= p["ends_on"]]
+        if found:
+            return found[0]
+    raise ToolError("Which year? e.g. 2026/27, a date inside it, last or current. FreeAgent has: "
+                    + ", ".join(f"{p['starts_on']}..{p['ends_on']}" for p in years))
+
+
+def _section(code: str) -> str:
+    """FreeAgent's nominal code ranges."""
+    head = (code or "9")[0]
+    return {"0": "income", "1": "cost_of_sales"}.get(head, "expenses" if head in "2345" else "balance_sheet")
+
+
+def _months(start: str, end: str) -> list[tuple[str, str]]:
+    out = []
+    first = date.fromisoformat(start)
+    last = date.fromisoformat(end)
+    while first <= last:
+        nxt = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+        out.append((first.isoformat(), min(nxt - timedelta(days=1), last).isoformat()))
+        first = nxt
+    return out
+
+
+@tool("get_tax_year",
+      "A year's figures from FreeAgent, for tax questions (how much tax, what's allowable, when to buy "
+      "equipment, drawings or salary and dividends…): the profit and loss; every income and expense "
+      "category's total for the year (trial balance, by nominal code: debits positive, credits negative); "
+      "capital assets with their tax values (capital allowances); the balance sheet; the year's VAT "
+      "returns with box figures; payroll (a limited company's); and the tax returns for the year. "
+      "`year`: 2026/27, a date inside it, last or current (default; to date). `by_month: true` adds "
+      "income and expenses month by month.",
+      {"year": _s("e.g. 2026/27, last, current"), "by_month": {"type": "boolean"}},
+      read_only=True)
+async def _tax_year(server: "McpServer", args: dict[str, Any]) -> Any:
+    company = await _company(server)
+    period = _year(company, args.get("year") or "")
+    today = date.today().isoformat()
+    to = min(period["ends_on"], today)
+    span = {"from_date": period["starts_on"], "to_date": to}
+    notes: list[str] = []
+    out: dict[str, Any] = {
+        "business": _business(company),
+        "year": {**period, "figures_to": to, "complete": to == period["ends_on"]},
+    }
+
+    async def pnl() -> None:
+        data = await _fa_or_note(server, notes, "Profit and loss", "accounting/profit_and_loss/summary", span)
+        out["profit_and_loss"] = (data or {}).get("profit_and_loss_summary")
+
+    async def categories() -> None:
+        data = await _fa_or_note(server, notes, "Trial balance", "accounting/trial_balance/summary", span)
+        sections: dict[str, list[dict[str, Any]]] = {}
+        for line in (data or {}).get("trial_balance_summary") or []:
+            total = float(line.get("total") or 0)
+            if not total:
+                continue
+            code = str(line.get("display_nominal_code") or line.get("nominal_code") or "")
+            sections.setdefault(_section(code), []).append(
+                {"code": code, "name": line.get("name"), "total": round(total, 2)})
+        out["by_category"] = sections
+
+    async def balance_sheet() -> None:
+        data = await _fa_or_note(server, notes, "Balance sheet", "accounting/balance_sheet", {"as_at_date": to})
+        out["balance_sheet"] = (data or {}).get("balance_sheet")
+
+    async def assets() -> None:
+        data = await _fa_or_note(server, notes, "Capital assets", "capital_assets",
+                                 {"view": "all", "include_history": "true"})
+        kept = []
+        for a in (data or {}).get("capital_assets") or []:
+            if a.get("purchased_on", "") > to or (a.get("disposed_on") and a["disposed_on"] < period["starts_on"]):
+                continue
+            history = [h for h in a.get("capital_asset_history") or []
+                       if period["starts_on"] <= (h.get("date") or "") <= period["ends_on"]]
+            kept.append(_compact({**_drop(a, "capital_asset_history", "created_at", "updated_at"),
+                                  "this_year": history}))
+        out["capital_assets"] = kept
+
+    async def vat() -> None:
+        if company.get("sales_tax_registration_status") != "Registered":
+            return
+        data = await _fa_or_note(server, notes, "VAT returns", "vat_returns")
+        returns = [r for r in (data or {}).get("vat_returns") or []
+                   if r.get("period_ends_on", "") >= period["starts_on"] and r.get("period_starts_on", "") <= period["ends_on"]]
+        out["vat_returns"] = await _vat_with_boxes(server, notes, returns, lambda r: True)
+
+    async def payroll() -> None:
+        if not _is_company(company):
+            return
+        tax_year_end = int(period["ends_on"][:4]) + (1 if period["ends_on"][5:] > "04-05" else 0)
+        data = await _fa_or_note(server, notes, "Payroll", f"payroll/{tax_year_end}")
+        if data is not None:
+            out["payroll"] = data
+
+    async def returns() -> None:
+        found = []
+        if _is_company(company):
+            data = await _fa_or_note(server, notes, "Corporation tax", "corporation_tax_returns")
+            found += [{"kind": "corporation_tax", **r} for r in (data or {}).get("corporation_tax_returns") or []
+                      if r.get("period_ends_on") == period["ends_on"]]
+        users = await _fa_or_note(server, notes, "People", "users")
+        for person in _people((users or {}).get("users") or []):
+            data = await _fa_or_note(server, notes, f"Self assessment for {person['name']}",
+                                     f"users/{person['id']}/self_assessment_returns")
+            # the tax year (to 5 April) the accounting year ends in
+            found += [{"kind": "self_assessment", "person": person["name"], **r}
+                      for r in (data or {}).get("self_assessment_returns") or []
+                      if r.get("period_starts_on", "") <= period["ends_on"] <= r.get("period_ends_on", "")]
+        out["tax_returns"] = found
+
+    async def monthly() -> None:
+        if not args.get("by_month"):
+            return
+        async def one(a: str, b: str) -> dict[str, Any]:
+            data = await _fa_or_note(server, notes, f"Profit and loss {a[:7]}", "accounting/profit_and_loss/summary",
+                                     {"from_date": a, "to_date": b})
+            p = (data or {}).get("profit_and_loss_summary") or {}
+            return {"month": a[:7], "income": p.get("income"), "expenses": p.get("expenses"),
+                    "operating_profit": p.get("operating_profit")}
+        out["by_month"] = list(await asyncio.gather(*(one(a, b) for a, b in _months(period["starts_on"], to))))
+
+    await asyncio.gather(pnl(), categories(), balance_sheet(), assets(), vat(), payroll(), returns(), monthly())
+    if not _is_company(company):
+        out["note"] = ("A sole trader pays income tax and Class 4 National Insurance on the year's profit "
+                       "through self assessment; drawings aren't an expense. Figures are FreeAgent's.")
+    if notes:
+        out["not_available"] = notes
+    return _compact(out)
 
 
 # email -----------------------------------------------------------------------
@@ -1018,6 +1429,24 @@ _BOTH_MODES = {"call_api"}
 # ---- prompts ----------------------------------------------------------------
 
 PROMPTS = {
+    "check_unsure_receipts": {
+        "description": "Go through the receipts the Mac wasn't sure about, checking each against its picture.",
+        "arguments": [],
+        "text": ("Use list_unsure_receipts, then for each one read get_receipt_text and look at "
+                 "get_receipt_image. Tell me what each receipt really says where it differs from what "
+                 "was read (supplier, date, total, VAT, VAT number, a tip or service charge), in a short "
+                 "table. Don't change anything until I say which to fix; then use update_receipt."),
+    },
+    "tax_review": {
+        "description": "Where the business stands on tax for a year, and legitimate ways to pay less.",
+        "arguments": [{"name": "year", "description": "e.g. 2026/27, or current", "required": False}],
+        "text": ("Review my tax position for {year} with Receipt Bridge. Use get_overview (is it a sole "
+                 "trader or a company?), get_tax_year and get_tax_returns. Tell me: the profit so far and "
+                 "a rough estimate of the tax and NI on it (say it's an estimate and show the working), "
+                 "what's due and when, expenses that look miscategorised or missing (compare with "
+                 "get_statement's missing receipts), capital purchases and allowances, VAT points, and "
+                 "legitimate ways to reduce tax I should ask my accountant about. Change nothing."),
+    },
     "audit_period": {
         "description": "Audit a month or accounting year: missing receipts, unexplained or unapproved "
                        "payments, odd categories and VAT.",
@@ -1128,7 +1557,7 @@ class McpServer:
             args = params.get("arguments") or {}
             return {"description": prompt["description"], "messages": [{
                 "role": "user", "content": {"type": "text", "text": prompt["text"].format(
-                    period=args.get("period") or "this month")}}]}
+                    period=args.get("period") or "this month", year=args.get("year") or "this year")}}]}
         if method in ("resources/list", "resources/templates/list"):
             return {"resources": []} if method == "resources/list" else {"resourceTemplates": []}
         raise _RpcError(-32601, f"Method not found: {method}")

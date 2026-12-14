@@ -247,8 +247,14 @@ def test_receipt_text_before_pictures() -> None:
         image = c.tool("get_receipt_image", id=photo)["content"]
         assert image[-1]["type"] == "image" and image[-1]["mimeType"] in ("image/jpeg", "image/png")
         assert len(image[-1]["data"]) > 10
-        document = c.tool("get_receipt_image", id=pdf)["content"]
-        assert document[-1]["type"] == "resource" and document[-1]["resource"]["mimeType"] == "application/pdf"
+        original = mcp_server._draw_pages
+        mcp_server._draw_pages = lambda *a: 0          # the Swift reader isn't built in a test
+        try:
+            document = c.tool("get_receipt_image", id=pdf)["content"]
+        finally:
+            mcp_server._draw_pages = original
+        assert document[-1]["type"] == "image", "a PDF comes back as a picture of its page, not a file"
+        assert document[0]["text"].endswith("page 1")
 
 
 def test_changes_go_through_the_apps_own_checks() -> None:
@@ -313,6 +319,161 @@ def test_prompts() -> None:
         assert "audit_period" in names
         got = c.rpc("prompts/get", {"name": "audit_period", "arguments": {"period": "2026-11"}})["result"]
         assert "2026-11" in got["messages"][0]["content"]["text"]
+
+
+def test_unsure_receipts_point_at_the_picture() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        service = _service(Path(tmp))
+        sure = _stage(service, "Bean There", 3.5, total_status="confirmed")
+        unsure = _stage(service, "Ruays Pizza", None, data=PNG, suffix=".png", source="photo",
+                        extra_json=json.dumps({"rows": ["Rudy's", "To Pay: £54.34"],
+                                               "flags": ["Several totals (54.34 or 49.40). A split bill? Enter what you paid."]}))
+        c = Client(service)
+        listed = c.data("list_unsure_receipts")
+        ids = [r["id"] for r in listed["receipts"]]
+        assert unsure in ids and sure not in ids, listed
+        doubts = next(r for r in listed["receipts"] if r["id"] == unsure)["unsure"]
+        assert "No total" in doubts and "Split bill?" in doubts and len(doubts) == len(set(d.lower() for d in doubts))
+        text = c.data("get_receipt_text", id=unsure)
+        assert text["unsure"] == doubts and "get_receipt_image" in text["advice"]
+        assert "Several totals (54.34 or 49.40)" in text["picked_out"]["flags"][0], "the full wording is there too"
+        assert "unsure" not in c.data("get_receipt_text", id=sure)
+
+
+class FakeFreeAgent:
+    """Answers FreeAgent GETs from a dict of path → JSON. Made-up figures."""
+    connected = True
+
+    def __init__(self, pages: dict[str, dict]):
+        self.pages = pages
+        self.asked: list[tuple[str, dict | None]] = []
+
+    def get(self, path, params=None):
+        from app.freeagent import FreeAgentError
+        self.asked.append((path, params))
+        if path not in self.pages:
+            raise FreeAgentError(f"FreeAgent GET {path} failed (404): not found")
+        body = json.dumps(self.pages[path]).encode()
+
+        class Response:
+            content = body
+            links: dict = {}
+
+            def json(self):
+                return json.loads(body)
+        return Response()
+
+
+YEARS = [{"starts_on": "2025-04-06", "ends_on": "2026-04-05"}, {"starts_on": "2026-04-06", "ends_on": "2027-04-05"}]
+SOLE_TRADER = {
+    "company": {"company": {"name": "Example Lighting", "type": "UkSoleTrader", "annual_accounting_periods": YEARS,
+                            "sales_tax_registration_status": "Registered", "sales_tax_effective_date": "2026-07-04"}},
+    "users": {"users": [
+        {"url": "https://api.freeagent.com/v2/users/11", "first_name": "Sam", "last_name": "Example", "role": "Owner",
+         "ni_number": "AB123456C", "unique_tax_reference": "1234567890", "email": "sam@example.com"},
+        {"url": "https://api.freeagent.com/v2/users/12", "first_name": "Al", "last_name": "Counts", "role": "Accountant"}]},
+    "users/11/self_assessment_returns": {"self_assessment_returns": [
+        {"period_starts_on": "2025-04-06", "period_ends_on": "2026-04-05", "filing_status": "unfiled",
+         "payments": [{"label": "Balancing Payment", "amount_due": "1000.00", "due_on": "2027-01-31", "status": "unpaid"}]},
+        {"period_starts_on": "2026-04-06", "period_ends_on": "2027-04-05", "filing_status": "unfiled", "payments": []}]},
+    "company/tax_timeline": {"timeline_items": [{"description": "VAT Return 11 26", "nature": "Payment Due",
+                                                 "dated_on": "2027-01-07", "amount_due": "400.00"}]},
+    "vat_returns": {"vat_returns": [
+        {"period_starts_on": "2026-07-04", "period_ends_on": "2026-08-31", "filing_status": "filed"},
+        {"period_starts_on": "2026-09-01", "period_ends_on": "2026-11-30", "filing_status": "unfiled"}]},
+    "vat_returns/2026-08-31": {"vat_return": {"period_ends_on": "2026-08-31", "filing_status": "filed",
+                                              "breakdown": {"rows": [{"box_number": 1, "value": "100.00"}]}}},
+    "vat_returns/2026-11-30": {"vat_return": {"period_ends_on": "2026-11-30", "filing_status": "unfiled",
+                                              "breakdown": {"rows": [{"box_number": 1, "value": "500.00"}]}}},
+    "accounting/profit_and_loss/summary": {"profit_and_loss_summary": {"income": "50000", "expenses": "5000",
+                                                                       "operating_profit": "45000"}},
+    "accounting/trial_balance/summary": {"trial_balance_summary": [
+        {"display_nominal_code": "001", "name": "Sales", "total": "-50000"},
+        {"display_nominal_code": "285", "name": "Accommodation and Meals", "total": "300.5"},
+        {"display_nominal_code": "365", "name": "Office Equipment", "total": "0"},
+        {"display_nominal_code": "750", "name": "Bank account", "total": "12000"}]},
+    "accounting/balance_sheet": {"balance_sheet": {"total_assets": "12000"}},
+    "capital_assets": {"capital_assets": [
+        {"description": "Laptop", "purchased_on": "2026-05-01", "asset_type": "Computer Equipment",
+         "capital_asset_history": [{"type": "purchase", "date": "2026-05-01", "value": "2000", "tax_value": "2000"}]},
+        {"description": "Old van", "purchased_on": "2020-01-01", "disposed_on": "2024-01-01"}]},
+}
+
+
+def _with_freeagent(service: ReceiptService, pages: dict) -> FakeFreeAgent:
+    fake = FakeFreeAgent(pages)
+    service._freeagent = lambda: fake
+    return fake
+
+
+def test_a_sole_traders_tax_returns() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        service = _service(Path(tmp))
+        _with_freeagent(service, SOLE_TRADER)
+        c = Client(service, mode="read")
+        got = c.data("get_tax_returns")
+        assert got["business"]["type"] == "sole trader"
+        assert "corporation_tax" not in got and "final_accounts" not in got
+        sa = got["self_assessment"]
+        assert [p["person"] for p in sa] == ["Sam Example"], "only owners, directors and partners file"
+        text = json.dumps(got)
+        assert "AB123456C" not in text and "1234567890" not in text and "sam@example.com" not in text
+        assert [r["breakdown"]["rows"][0]["value"] for r in got["vat"]] == ["100.00", "500.00"], \
+            "box figures for the last filed and the unfiled"
+        assert got["coming_up"][0]["amount_due"] == "400.00"
+        refused = c.tool("get_tax_returns", kind="corporation_tax")
+        assert refused["isError"] and "sole trader" in refused["content"][0]["text"]
+        one = c.data("get_tax_returns", kind="vat", period_ends_on="2026-11-30")
+        assert one["vat"][0]["breakdown"]["rows"][0]["value"] == "500.00"
+
+
+def test_a_sole_traders_tax_year() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        service = _service(Path(tmp))
+        fake = _with_freeagent(service, SOLE_TRADER)
+        c = Client(service, mode="read")
+        got = c.data("get_tax_year", year="2026/27", by_month=True)
+        assert got["year"]["starts_on"] == "2026-04-06" and got["year"]["ends_on"] == "2027-04-05"
+        assert got["profit_and_loss"]["operating_profit"] == "45000"
+        assert got["by_category"]["income"] == [{"code": "001", "name": "Sales", "total": -50000.0}]
+        assert got["by_category"]["expenses"] == [{"code": "285", "name": "Accommodation and Meals", "total": 300.5}]
+        assert [a["description"] for a in got["capital_assets"]] == ["Laptop"], "an asset sold years ago is left out"
+        assert got["capital_assets"][0]["this_year"][0]["tax_value"] == "2000"
+        assert [r["period_ends_on"] for r in got["tax_returns"]] == ["2027-04-05"]
+        assert "payroll" not in got and "self assessment" in got["note"]
+        assert len(got["by_month"]) >= 1 and got["by_month"][0]["month"] == "2026-04"
+        assert all(p != "corporation_tax_returns" for p, _ in fake.asked)
+        span = next(params for p, params in fake.asked if p == "accounting/trial_balance/summary")
+        assert span["from_date"] == "2026-04-06"
+        last = c.data("get_tax_year", year="2025/26")
+        assert last["year"]["complete"] and last["tax_returns"][0]["payments"][0]["amount_due"] == "1000.00"
+        assert c.tool("get_tax_year", year="1999/00")["isError"]
+
+
+def test_a_companys_tax_adds_corporation_tax_and_payroll() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        service = _service(Path(tmp))
+        pages = {**SOLE_TRADER,
+                 "company": {"company": {**SOLE_TRADER["company"]["company"], "type": "UkLimitedCompany"}},
+                 "corporation_tax_returns": {"corporation_tax_returns": [
+                     {"period_ends_on": "2027-04-05", "amount_due": "9000", "filing_status": "draft"}]},
+                 "final_accounts_reports": {"final_accounts_reports": []},
+                 "payroll/2027": {"periods": [{"period": 0, "status": "filed"}], "payments": []}}
+        _with_freeagent(service, pages)
+        c = Client(service, mode="read")
+        got = c.data("get_tax_returns")
+        assert got["business"]["type"] == "limited company" and got["corporation_tax"][0]["amount_due"] == "9000"
+        year = c.data("get_tax_year", year="2026/27")
+        assert year["payroll"]["periods"][0]["status"] == "filed"
+        assert any(r["kind"] == "corporation_tax" for r in year["tax_returns"])
+        assert "note" not in year
+
+
+def test_tax_without_freeagent_says_so() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Client(_service(Path(tmp)), mode="read")
+        result = c.tool("get_tax_year")
+        assert result["isError"] and "isn't connected" in result["content"][0]["text"]
 
 
 # ---- connecting Claude ----------------------------------------------------
