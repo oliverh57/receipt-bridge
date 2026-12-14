@@ -63,9 +63,25 @@ else
   "$PYTHON" -m venv "$PROJECT/.venv" || fail "Couldn't set up Python in $PROJECT/.venv."
 fi
 
+install_requirements() {
+  "$PROJECT/.venv/bin/python" -m pip install --quiet --upgrade pip >/dev/null 2>&1
+  "$PROJECT/.venv/bin/python" -m pip install --quiet -r "$PROJECT/requirements.txt"
+}
+
 echo "2/4  Installing what the app needs (a few minutes the first time)…"
-"$PROJECT/.venv/bin/python" -m pip install --quiet --upgrade pip >/dev/null 2>&1
-"$PROJECT/.venv/bin/python" -m pip install --quiet -r "$PROJECT/requirements.txt" || fail "Couldn't download the app's parts. Check the internet connection and try again."
+if ! install_requirements; then
+  # Often this Mac's Python is too new for one of the app's parts (nothing
+  # built for it yet). A Python of the app's own, in this folder, that no
+  # Homebrew upgrade can remove, then: unless that's what failed already.
+  case "$(readlink -f "$PROJECT/.venv/bin/python" 2>/dev/null)" in
+    "$PROJECT/.python/"*) fail "Couldn't download the app's parts. Check the internet connection and try again." ;;
+  esac
+  echo "     That Python didn't work for the app, so downloading one for it (about 20 MB)…"
+  PYTHON="$(fetch_python)" || fail "Couldn't download Python. Check the internet connection and try again."
+  rm -rf "$PROJECT/.venv"
+  "$PYTHON" -m venv "$PROJECT/.venv" || fail "Couldn't set up Python in $PROJECT/.venv."
+  install_requirements || fail "Couldn't download the app's parts. Check the internet connection and try again."
+fi
 
 echo "3/4  Installing the browser used to fetch supplier receipts…"
 "$PROJECT/.venv/bin/python" -m playwright install chromium >/dev/null || fail "Couldn't download the browser. Check the internet connection and try again."
