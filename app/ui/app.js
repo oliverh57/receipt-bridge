@@ -1039,6 +1039,41 @@ function tflCard(on, usual) {
     </div>`;
 }
 
+/** Settings → Claude: whether Claude (Desktop or Code) can reach the app,
+ * and how much it may do (app/mcp_server.py). */
+function claudeCard(c) {
+  c = c || { mode: "off", claude_desktop: {} };
+  const mode = c.mode || "off";
+  const seg = (value, label) =>
+    `<button class="seg ${mode === value ? "on" : ""}" data-action="claude-mode" data-mode="${value}" aria-pressed="${mode === value}">${label}</button>`;
+  const what = {
+    off: "Claude can't reach Receipt Bridge.",
+    read: "Claude can look at your receipts (the text read on this Mac, and the photo or PDF when it asks), the bank feed, emails and FreeAgent, to answer questions and check your books. It can't change anything.",
+    full: "Claude can also do anything you can in this window: correct receipts, link and file them, explain and approve payments in FreeAgent, undo. It should ask you first, and Claude Desktop asks before each change.",
+  }[mode];
+  const d = c.claude_desktop || {};
+  const desktop = !d.installed
+    ? `<div class="sub">Claude Desktop isn't on this Mac.</div>`
+    : d.current ? `<div class="sub">Added. Quit and reopen Claude Desktop if it doesn't show Receipt Bridge yet.</div>`
+    : `<div class="sub">${d.added ? "Added before, from another folder: add it again." : "Adds Receipt Bridge to Claude Desktop's settings; then quit and reopen Claude Desktop."}</div>`;
+  return `<div class="card">
+      <div class="card-head"><h3>Claude access</h3></div>
+      <div class="card-row"><div class="grow">Let Claude use Receipt Bridge<div class="sub">${what}</div></div>
+        <div class="segmented" role="group" aria-label="Claude access">${seg("off", "Off")}${seg("read", "Read only")}${seg("full", "Full access")}</div></div>
+    </div>
+    ${mode === "off" ? "" : `<div class="card">
+      <div class="card-head"><h3>Connect Claude</h3></div>
+      <div class="card-row"><div class="grow">Claude Desktop${desktop}</div>
+        <button class="btn small" data-action="claude-desktop" ${!d.installed || d.current ? "disabled" : ""}>${d.current ? "Added" : "Add to Claude Desktop"}</button></div>
+      <div class="card-row"><div class="grow">Claude Code<div class="sub">Run this once in Terminal:</div>
+          <code class="claude-cmd">${esc(c.claude_code || "")}</code></div>
+        <button class="btn small" data-action="claude-copy">Copy</button></div>
+      <div class="card-note">Claude opens Receipt Bridge when it needs it. Everything stays on this Mac apart from what Claude reads in your conversation.</div>
+      <div class="card-row"><div class="grow">New key<div class="sub">Locks out anything holding a copy of the old one. Claude Desktop and Claude Code read it from this Mac each time, so they carry on.</div></div>
+        <button class="btn small" data-action="claude-new-key">New key</button></div>
+    </div>`}`;
+}
+
 /** One status for the connection: never "Connected" beside a problem. */
 function freeagentStatus(fa) {
   if (!fa.error) return `<span class="pill ok">Connected</span>`;
@@ -1152,6 +1187,7 @@ function renderSettings() {
   const sections = {
     about: state.settingsTab === "about" ? aboutHtml() : "",
     freeagent: freeagentCard(s.freeagent) + (s.freeagent?.connected ? tflCard(s.tfl_receipts, s.tfl_journey) : ""),
+    claude: claudeCard(s.claude),
 
     email: `
       ${gmailCard(s)}
@@ -1233,6 +1269,7 @@ const SETTINGS_TABS = [
   ["general", "General", "Startup, appearance, notifications, receipt inbox and archive.", ""],
   ["freeagent", "FreeAgent", "Where receipts are matched and filed.", "Connections"],
   ["email", "Email", "Optional. Finds receipts from these suppliers in Gmail and adds them to Files.", "Connections"],
+  ["claude", "Claude", "Optional. Lets Claude look through your receipts and books to answer questions about them and check them.", "Connections"],
   ["about", "About", "Version, updates, licence, terms, and the software Receipt Bridge is built on.", "foot"],
 ];
 
@@ -1600,6 +1637,18 @@ document.addEventListener("keydown", (e) => {
   e.stopImmediatePropagation();
 }, true);
 
+/** The Claude Code command selected, for Cmd-C, when the clipboard is refused. */
+function selectCommand() {
+  const el = document.querySelector(".claude-cmd");
+  if (!el) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  toast("Selected: press ⌘C to copy it.", 4000);
+}
+
 // ---- actions -----------------------------------------------------------
 
 async function act(fn) {
@@ -1696,6 +1745,26 @@ document.addEventListener("click", (e) => {
     case "settings-tab":
       state.settingsTab = target.dataset.tab;
       return render();
+    case "claude-mode":
+      if (state.snap.claude) state.snap.claude.mode = target.dataset.mode;
+      render();
+      return act(() => api("/api/settings/mcp", { method: "POST", body: { mode: target.dataset.mode } }));
+    case "claude-desktop":
+      return act(async () => {
+        await api("/api/settings/mcp/claude-desktop", { method: "POST" });
+        toast("<b>Added to Claude Desktop.</b> Quit and reopen Claude Desktop to use it.");
+      });
+    case "claude-copy": {
+      const text = state.snap.claude?.claude_code || "";
+      const done = () => toast("Copied. Paste it into Terminal and press Return.", 4000);
+      if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text).then(done, () => selectCommand());
+      return selectCommand();
+    }
+    case "claude-new-key":
+      return act(async () => {
+        await api("/api/settings/mcp/new-key", { method: "POST" });
+        toast("New key made. Anything connected before has to reconnect.", 4000);
+      });
     case "connect-ask":
       state.gmailAsk = { months: 3, date: "" };
       return render();

@@ -241,3 +241,31 @@ once (category `updates`, never held for a summary).
 | `POST /api/updates/check` | check now; `{started: false}` if a check is already running |
 | `POST /api/updates/install` | queue the install on the worker; the app restarts when it's done (400 when there's nothing to install, or this is a git checkout) |
 | `POST /api/updates/open` | open `url` (always a github.com page) in the browser |
+
+## Claude (MCP)
+
+Off until Settings → Claude turns it on (`app/mcp_server.py`). `state.claude`
+is `{mode: off|read|full, claude_desktop: {installed, added, current},
+claude_code}` (`claude_code`: the `claude mcp add` command to show).
+
+| Call | Body | Does |
+|---|---|---|
+| `POST /api/settings/mcp` | `{mode}` | off, read (only tools that change nothing; `call_api` GETs only) or full. Turning it on makes the key |
+| `POST /api/settings/mcp/claude-desktop` | — | adds `receipt-bridge` to Claude Desktop's `claude_desktop_config.json` (other entries kept; the old file saved as `.bak`). 400 if that file isn't valid JSON |
+| `POST /api/settings/mcp/new-key` | — | a new key; anything holding the old one is refused |
+
+`POST /mcp` is the MCP endpoint itself (JSON-RPC 2.0, streamable HTTP in
+plain-JSON mode: every answer comes back on its POST; `GET /mcp` is 405). It's
+outside `/api/`, so instead of the per-launch token it needs `Authorization:
+Bearer <key>`, the key in `data/mcp.json` (owner-only, with `url`: where this
+launch listens), and `Content-Type: application/json`; a foreign `Origin` gets
+403, as does any request while it's off. `app/mcp_bridge.py` is what clients
+start: it relays stdio to this endpoint, reading the key each time, and opens
+the app when it isn't running.
+
+Tools that change something call these `/api/` routes in-process, so they get
+the same checks and queueing as the window, and wait for queued work before
+answering. `call_api` reaches any route without a tool of its own, except
+reset, the licence, `/api/settings/mcp…`, installing updates and the Mac file
+pickers.
+

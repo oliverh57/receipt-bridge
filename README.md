@@ -89,6 +89,20 @@ New versions arrive inside the app (**Update now**).
    **Bank** or **Expense** and **Add to Files**. The attached PDF, or else
    the email itself as a PDF, becomes the receipt.
 
+7. **Claude** (optional, off until you turn it on in **Settings → Claude**)
+   lets Claude Desktop or Claude Code use Receipt Bridge to answer
+   questions about your books and check them: what's missing in a month,
+   whether a VAT claim matches its receipt, what a payment was for.
+   **Read only** lets it look at receipts (the text already read on this
+   Mac first, the photo or PDF only when it needs it), Bank Feed, your
+   email and FreeAgent (profit and loss, invoices, bills, VAT returns),
+   changing nothing. **Full access** also lets it do anything the window
+   can: correct and file receipts, explain and approve payments, undo.
+   **Add to Claude Desktop** sets Claude Desktop up (then quit and reopen
+   it); for Claude Code, copy the command shown there into Terminal. Claude
+   opens Receipt Bridge when it needs it. Claude Desktop also offers two
+   ready-made prompts: *audit_period* and *vat_check*.
+
 **Settings → About** (also the app menu's *About Receipt Bridge*) shows the
 version, whether the licence file is installed, where your data is kept, the
 end user licence agreement (`docs/EULA.md`) and the licence of every
@@ -193,6 +207,8 @@ app/
   setup_guide.py    first-run guide: inbox folders, the Shortcut's settings file, QR code
   receipt_reader.py / receipt_text.py   on-device OCR (Swift helper) and the reading rules
   freeagent.py      FreeAgent OAuth and API (writes only when the filer allows)
+  mcp_server.py     Claude's way in (MCP): tools over the local API, Settings → Claude
+  mcp_bridge.py     what Claude Desktop / Code start: relays stdio to the app's /mcp
   matcher.py        receipt ↔ bank transaction
   filer.py          filing, VAT splits, recovery, undo
 native/             receipt-reader.swift, compiled on first use into data/bin/
@@ -212,6 +228,10 @@ Design rules that hold it together:
   sees *Receipt Bridge*, not *Python* — which also makes single-instance work.
 - **The local server is locked down.** A per-launch token plus a Host check stop
   other web pages, or DNS rebinding, from driving it.
+- **The launcher finds Python when the app opens.** It isn't linked to the
+  Python it was built with, so a Homebrew upgrade that removes that version
+  doesn't stop the app opening; if `.venv`'s Python itself has gone, the app
+  offers **Repair**, which runs the installer again.
 
 ### Trainline
 

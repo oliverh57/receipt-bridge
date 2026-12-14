@@ -283,6 +283,7 @@ details.log pre {
   white-space: pre-wrap; user-select: text; -webkit-user-select: text;
 }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.claude-cmd { display: block; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--hover); word-break: break-all; user-select: text; -webkit-user-select: text; }
 
 /* ---- toast ----------------------------------------------------------- */
 

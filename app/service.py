@@ -3838,6 +3838,7 @@ class ReceiptService:
                 "too_big": self._inbox_bytes > INBOX_WARN_BYTES,
             },
             "setup": self.setup_snapshot(),
+            "claude": self.mcp_snapshot(),
         }
 
     def _last_scan_at(self) -> str | None:
@@ -4214,6 +4215,30 @@ class ReceiptService:
         self.db.set_state("pref:label_filed", "1" if enabled else "0")
         self._apply_label_filed()
         self._bump()
+
+    # ---- Claude (MCP), app/mcp_server.py -------------------------------
+
+    @property
+    def mcp_mode(self) -> str:
+        mode = self.db.get_state("pref:mcp", "off")
+        return mode if mode in ("off", "read", "full") else "off"
+
+    def set_mcp_mode(self, mode: str) -> None:
+        """Settings → Claude: off, read (only what changes nothing) or full."""
+        from . import mcp_server
+        if mode not in mcp_server.MODES:
+            raise ValueError("mode must be off, read or full")
+        if mode != "off":
+            mcp_server.ensure_key(self.config.data_dir)
+        self.db.set_state("pref:mcp", mode)
+        log.info("claude access: %s", mode)
+        self._bump()
+
+    def mcp_snapshot(self) -> dict[str, Any]:
+        from . import mcp_server
+        return {"mode": self.mcp_mode,
+                "claude_desktop": mcp_server.claude_desktop_status(),
+                "claude_code": mcp_server.claude_code_command()}
 
     def set_auto_scan(self, enabled: bool) -> None:
         self.db.set_state("pref:auto_scan", "1" if enabled else "0")

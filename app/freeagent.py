@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,9 @@ USER_AGENT = "Receipt Bridge (personal bookkeeping app)"
 API_VERSION = "2026-09-01"
 REFRESH_MARGIN = 120          # refresh when the access token has < 2 minutes left
 MAX_RETRY_AFTER = 60          # never sleep longer than this on a 429
+
+
+_REFRESH_LOCK = threading.Lock()
 
 
 class FreeAgentError(RuntimeError):
@@ -162,8 +166,17 @@ class FreeAgent:
         if not token or token.get("environment") != self.credentials.environment:
             raise NotConnected("FreeAgent isn't connected")
         if self.clock() >= float(token.get("expires_at", 0)) - REFRESH_MARGIN:
-            self._token_request({"grant_type": "refresh_token", "refresh_token": token["refresh_token"]})
-            token = self.store.load() or {}
+            # One refresh at a time across every client in the app (the worker,
+            # a screen, Claude): FreeAgent replaces the refresh token each time,
+            # so a second refresh racing the first would send a spent one and
+            # be told to sign in again.
+            with _REFRESH_LOCK:
+                token = self.store.load() or {}
+                if self.clock() >= float(token.get("expires_at", 0)) - REFRESH_MARGIN:
+                    if not token.get("refresh_token"):
+                        raise NotConnected("FreeAgent isn't connected")
+                    self._token_request({"grant_type": "refresh_token", "refresh_token": token["refresh_token"]})
+                    token = self.store.load() or {}
         return token["access_token"]
 
     # ---- reading ---------------------------------------------------------

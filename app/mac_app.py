@@ -403,6 +403,8 @@ class AppDelegate(NSObject):
         self.server = server
         self.api_url = f"http://{host}:{port}/"
         log.info("serving on %s", self.api_url)
+        from .mcp_server import publish_url
+        publish_url(self.config.data_dir, self.api_url)   # where Claude's bridge finds this launch
 
     def checkServer_(self, timer):
         def run():

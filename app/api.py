@@ -34,7 +34,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import bank_logos, tfl
+from . import bank_logos, mcp_server, tfl
 from .db import EXPORTED, FAILED, IGNORED, PENDING
 from .freeagent import VAT_SCHEMES, FreeAgentError
 from .service import ReceiptService
@@ -130,6 +130,8 @@ def create_app(service: ReceiptService) -> FastAPI:
     app = FastAPI(title="Receipt Bridge", docs_url=None, redoc_url=None, openapi_url=None)
     token = secrets.token_urlsafe(24)
     app.state.token = token
+    mcp = mcp_server.McpServer(service, app, token)
+    app.state.mcp = mcp
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -152,6 +154,68 @@ def create_app(service: ReceiptService) -> FastAPI:
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    # ---- Claude (MCP) ------------------------------------------------------
+    #
+    # Off unless Settings → Claude turns it on (app/mcp_server.py). Outside
+    # /api/, so the per-launch token doesn't apply: a client proves itself
+    # with the key in data/mcp.json instead (app/mcp_bridge.py reads it).
+    # The Host check above still applies; a browser page is kept out by the
+    # key, the JSON content type (which needs a preflight this server never
+    # approves) and the Origin check.
+
+    @app.post("/mcp")
+    async def mcp_endpoint(request: Request) -> Response:
+        if mcp.mode == "off":
+            return JSONResponse({"error": "Claude access is off: turn it on in Receipt Bridge → Settings → Claude"},
+                                status_code=403)
+        key = mcp.key()
+        supplied = request.headers.get("authorization") or ""
+        if not key or not secrets.compare_digest(supplied.encode(), f"Bearer {key}".encode()):
+            return JSONResponse({"error": "wrong or missing key"}, status_code=401)
+        origin = request.headers.get("origin")
+        if origin and re.sub(r"^https?://", "", origin).rsplit(":", 1)[0] not in LOCAL_HOSTS:
+            return JSONResponse({"error": "forbidden origin"}, status_code=403)
+        if "application/json" not in (request.headers.get("content-type") or ""):
+            return JSONResponse({"error": "send JSON"}, status_code=415)
+        try:
+            message = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                                status_code=400)
+        answer = await mcp.handle(message)
+        if answer is None:
+            return Response(status_code=202)
+        return JSONResponse(answer)
+
+    @app.get("/mcp")
+    def mcp_stream() -> Response:
+        """No server-sent stream: every answer comes back on its POST."""
+        return Response(status_code=405, headers={"Allow": "POST"})
+
+    @app.post("/api/settings/mcp")
+    def mcp_settings(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            service.set_mcp_mode(str(body.get("mode") or ""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/settings/mcp/claude-desktop")
+    def mcp_claude_desktop() -> dict[str, Any]:
+        """Adds Receipt Bridge to Claude Desktop's own settings file."""
+        try:
+            mcp_server.add_to_claude_desktop()
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        service.touch()
+        return {"ok": True}
+
+    @app.post("/api/settings/mcp/new-key")
+    def mcp_new_key() -> dict[str, Any]:
+        """A new key: whatever had the old one can't connect any more."""
+        mcp_server.ensure_key(service.config.data_dir, fresh=True)
+        return {"ok": True}
 
     # ---- UI -------------------------------------------------------------
 

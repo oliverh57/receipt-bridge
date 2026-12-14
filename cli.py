@@ -82,6 +82,8 @@ def cmd_serve(args, config) -> int:
     service.start()
     service.sync_on_open()
     print(f"Receipt Bridge engine at http://{host}:{port}/  (Ctrl+C to stop)")
+    from app.mcp_server import publish_url
+    publish_url(config.data_dir, f"http://{host}:{port}/")
     uvicorn.run(create_app(service), host=host, port=port, log_level="warning")
     service.stop()
     return 0
