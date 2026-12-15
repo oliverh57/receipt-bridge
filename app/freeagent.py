@@ -245,6 +245,14 @@ class FreeAgent:
     def bank_accounts(self) -> list[dict]:
         return self.get_all("bank_accounts", "bank_accounts")
 
+    def create_bank_account(self, account: dict) -> dict:
+        response = self._request("POST", "bank_accounts", body={"bank_account": account})
+        return response.json()["bank_account"]
+
+    def update_bank_account(self, url: str, changes: dict) -> dict:
+        self._request("PUT", url, body={"bank_account": changes})
+        return self.get(url).json()["bank_account"]
+
     def projects(self) -> list[dict]:
         """Active projects: what a payment or expense can be re-billed to."""
         return self.get_all("projects", "projects", {"view": "active"})

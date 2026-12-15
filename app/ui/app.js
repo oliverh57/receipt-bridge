@@ -324,6 +324,7 @@ function applyTheme(theme) {
 }
 
 function render() {
+  if (claudeSliding) return;
   applyTheme(state.snap.theme);
   renderNav();
   renderStatus();
@@ -334,7 +335,9 @@ function render() {
     const old = document.querySelector(".settings");
     const top = old && old.dataset.tab === state.settingsTab ? old.scrollTop : 0;
     const open = [...document.querySelectorAll(".settings details[open] > summary")].map((s) => s.textContent);
+    const onSlider = document.activeElement?.dataset?.action === "claude-level";
     renderSettings();
+    if (onSlider) document.querySelector('[data-action="claude-level"]')?.focus();   // arrow keys carry on
     const fresh = document.querySelector(".settings");
     if (fresh) fresh.scrollTop = top;
     for (const s of document.querySelectorAll(".settings details > summary")) {
@@ -1039,18 +1042,41 @@ function tflCard(on, usual) {
     </div>`;
 }
 
-/** Settings → Claude: whether Claude (Desktop or Code) can reach the app,
+/** Claude's slider, in order (LEVELS in app/mcp_server.py): each level has
+ * the ones before it too. */
+const CLAUDE_LEVELS = [
+  { mode: "off", name: "Off" },
+  { mode: "bookkeeper", name: "Bookkeeper",
+    adds: "Reads your receipts, Bank Feed and emails. Corrects, links and files receipts, explains and approves payments, and can undo them." },
+  { mode: "accountant", name: "Accountant",
+    adds: "Also reads anything in FreeAgent: profit, tax returns, VAT, invoices and past years, to help with tax and your accounts." },
+  { mode: "admin", name: "Admin",
+    adds: "Also changes every setting here: FreeAgent and Gmail connections, bank accounts, VAT scheme, email rules and the receipt folder. For getting set up or finding out what's wrong." },
+];
+let claudeSliding = false;      // mid-drag: a redraw would take the slider away
+
+const claudeLevel = (mode) => Math.max(0, CLAUDE_LEVELS.findIndex((l) => l.mode === mode));
+
+/** What the slider's level allows, under it: redrawn as it moves. */
+function claudeLevelsHtml(level) {
+  return CLAUDE_LEVELS.slice(1).map((l, i) =>
+    `<li class="${i < level ? "on" : ""}"><b>${l.name}</b><span class="vh">${i < level ? " (on)" : " (not allowed)"}</span><span>${l.adds}</span></li>`).join("");
+}
+
+function claudeNote(level, c) {
+  if (level === 3) return `<span class="sub warn">Claude can change how Receipt Bridge is set up, and add or rename bank accounts in FreeAgent. Move it back down when you've finished.</span>`;
+  if (level === 0) return c?.was_read_only
+    ? "Read only has been replaced by these levels, so Claude is off until you choose one."
+    : "Claude can't see or do anything in Receipt Bridge.";
+  return "Claude should ask before it changes anything. If it needs more than this, it'll tell you which level to choose.";
+}
+
+/** Settings → Claude: whether Claude (Desktop or Code) can use the app,
  * and how much it may do (app/mcp_server.py). */
 function claudeCard(c) {
   c = c || { mode: "off", claude_desktop: {} };
   const mode = c.mode || "off";
-  const seg = (value, label) =>
-    `<button class="seg ${mode === value ? "on" : ""}" data-action="claude-mode" data-mode="${value}" aria-pressed="${mode === value}">${label}</button>`;
-  const what = {
-    off: "Claude can't reach Receipt Bridge.",
-    read: "Claude can look at your receipts (the text read on this Mac, and the photo or PDF when it asks), the bank feed, emails and FreeAgent, to answer questions and check your books. It can't change anything.",
-    full: "Claude can also do anything you can in this window: correct receipts, link and file them, explain and approve payments in FreeAgent, undo. It should ask you first, and Claude Desktop asks before each change.",
-  }[mode];
+  const level = claudeLevel(mode);
   const d = c.claude_desktop || {};
   const desktop = !d.installed
     ? `<div class="sub">Claude Desktop isn't on this Mac.</div>`
@@ -1058,8 +1084,15 @@ function claudeCard(c) {
     : `<div class="sub">${d.added ? "Added before, from another folder: add it again." : "Adds Receipt Bridge to Claude Desktop's settings; then quit and reopen Claude Desktop."}</div>`;
   return `<div class="card">
       <div class="card-head"><h3>Claude access</h3></div>
-      <div class="card-row"><div class="grow">Let Claude use Receipt Bridge<div class="sub">${what}</div></div>
-        <div class="segmented" role="group" aria-label="Claude access">${seg("off", "Off")}${seg("read", "Read only")}${seg("full", "Full access")}</div></div>
+      <div class="card-row"><div class="grow">What Claude may do in Receipt Bridge
+        <div class="claude-slider" style="--at:${level}">
+          <input type="range" min="0" max="3" step="1" value="${level}" data-action="claude-level"
+            aria-label="What Claude may do" aria-valuetext="${CLAUDE_LEVELS[level].name}">
+          <div class="claude-stops">${CLAUDE_LEVELS.map((l, i) =>
+            `<button type="button" tabindex="-1" class="${i === level ? "on" : ""}" data-action="claude-mode" data-mode="${l.mode}">${l.name}</button>`).join("")}</div>
+        </div>
+        <ul class="claude-levels">${claudeLevelsHtml(level)}</ul>
+        <div class="sub" id="claude-note">${claudeNote(level, c)}</div></div></div>
     </div>
     ${mode === "off" ? "" : `<div class="card">
       <div class="card-head"><h3>Connect Claude</h3></div>
@@ -1746,9 +1779,7 @@ document.addEventListener("click", (e) => {
       state.settingsTab = target.dataset.tab;
       return render();
     case "claude-mode":
-      if (state.snap.claude) state.snap.claude.mode = target.dataset.mode;
-      render();
-      return act(() => api("/api/settings/mcp", { method: "POST", body: { mode: target.dataset.mode } }));
+      return setClaudeLevel(claudeLevel(target.dataset.mode));
     case "claude-desktop":
       return act(async () => {
         await api("/api/settings/mcp/claude-desktop", { method: "POST" });
@@ -1956,9 +1987,35 @@ function saveVatChoice(el) {
   act(() => api(`/api/receipts/${el.dataset.id}/fields`, { method: "POST", body }));
 }
 
+function setClaudeLevel(level) {
+  claudeSliding = false;
+  const { mode } = CLAUDE_LEVELS[level];
+  if (state.snap.claude) Object.assign(state.snap.claude, { mode, was_read_only: false });
+  render();
+  return act(() => api("/api/settings/mcp", { method: "POST", body: { mode } }));
+}
+
+// Claude's slider: what each level allows shows as it moves; set when let go
+document.addEventListener("input", (e) => {
+  if (e.target.dataset?.action !== "claude-level") return;
+  claudeSliding = true;
+  const level = Number(e.target.value);
+  const box = e.target.closest(".claude-slider");
+  box.style.setProperty("--at", level);
+  box.querySelectorAll(".claude-stops button").forEach((b, i) => b.classList.toggle("on", i === level));
+  e.target.setAttribute("aria-valuetext", CLAUDE_LEVELS[level].name);
+  document.querySelector(".claude-levels").innerHTML = claudeLevelsHtml(level);
+  $("#claude-note").innerHTML = claudeNote(level, null);
+});
+// let go back where it started: no change event follows
+document.addEventListener("pointerup", () => setTimeout(() => {
+  if (claudeSliding) { claudeSliding = false; render(); }
+}, 50));
+
 function findReceiptAny(id) { return typeof findReceipt === "function" ? findReceipt(id) : null; }
 
 document.addEventListener("change", (e) => {
+  if (e.target.dataset.action === "claude-level") { setClaudeLevel(Number(e.target.value)); return; }
   const field = { "set-category": "category", "set-paid-by": "paid_by", "set-vat-treatment": "vat_treatment" }[e.target.dataset.action]
     || (e.target.dataset.action === "set-field" ? e.target.dataset.field : null);
   if (e.target.dataset.action === "set-vat-choice") { saveVatChoice(e.target); e.target.blur(); return; }

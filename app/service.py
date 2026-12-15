@@ -803,6 +803,82 @@ class ReceiptService:
         self._bump()
         self.sync_freeagent()
 
+    # What a new FreeAgent bank account may be; the rest (feeds, account
+    # numbers) is set up in FreeAgent itself.
+    BANK_TYPES = {"bank": "StandardBankAccount", "credit card": "CreditCardAccount"}
+
+    @staticmethod
+    def _bank_line(a: dict[str, Any]) -> dict[str, Any]:
+        """An account as the reference keeps it: never its number."""
+        return {"url": a["url"], "name": a.get("name", ""), "currency": a.get("currency", "GBP"),
+                "type": a.get("type", ""), "status": a.get("status", "active"),
+                "is_personal": bool(a.get("is_personal"))}
+
+    def _write_bank_account(self, write: Callable[[FreeAgent], dict[str, Any]]) -> dict[str, Any]:
+        client = self._freeagent()
+        if client is None or not client.connected:
+            raise ValueError("Connect FreeAgent first")
+        client.writes_allowed = True
+        try:
+            return self._bank_line(write(client))
+        finally:
+            client.writes_allowed = False
+
+    def add_bank_account(self, name: str, opening_balance: float, kind: str = "bank", currency: str = "GBP",
+                         bank_name: str = "", last_four: str = "", is_personal: bool = False,
+                         use_here: bool = False) -> dict[str, Any]:
+        """Add a bank account to the company in FreeAgent, and (`use_here`)
+        match receipts to it. Waits for FreeAgent: it's asked for one at a time."""
+        name, currency = name.strip(), (currency or "GBP").strip().upper()
+        if not name:
+            raise ValueError("The account needs a name")
+        if kind not in self.BANK_TYPES:
+            raise ValueError("type is bank or credit card")
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError("currency is three letters, like GBP")
+        account: dict[str, Any] = {"type": self.BANK_TYPES[kind], "name": name, "currency": currency,
+                                   "opening_balance": f"{float(opening_balance):.2f}", "is_personal": bool(is_personal)}
+        if bank_name.strip():
+            account["bank_name"] = bank_name.strip()
+        if kind == "credit card":
+            if not re.fullmatch(r"\d{4}", last_four or ""):
+                raise ValueError("A credit card needs its last four digits")
+            account["account_number"] = last_four
+        added = self._write_bank_account(lambda client: client.create_bank_account(account))
+        log.info("added bank account to FreeAgent: %s", name)
+        self._remember_bank_account(added)
+        if use_here:
+            self.set_freeagent_accounts([*self._freeagent_accounts(), added["url"]])
+        else:
+            self.sync_freeagent()
+        return added
+
+    def update_bank_account(self, url: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """Rename, hide, bring back or mark personal one of FreeAgent's bank accounts."""
+        if url not in {a["url"] for a in self._freeagent_reference().get("bank_accounts", [])}:
+            raise ValueError("Not a bank account in this FreeAgent company")
+        changes = {k: v for k, v in changes.items() if k in ("name", "status", "bank_name", "is_personal")}
+        if not changes:
+            raise ValueError("Nothing to change")
+        if "name" in changes and not str(changes["name"]).strip():
+            raise ValueError("The account needs a name")
+        if changes.get("status", "active") not in ("active", "hidden"):
+            raise ValueError("status is active or hidden")
+        now = self._write_bank_account(lambda client: client.update_bank_account(url, changes))
+        log.info("changed bank account in FreeAgent: %s (%s)", now["name"], ", ".join(changes))
+        self._remember_bank_account(now)
+        self.sync_freeagent()
+        return now
+
+    def _remember_bank_account(self, account: dict[str, Any]) -> None:
+        """Into the list now, rather than when the next sync gets there."""
+        reference = json.loads(self.db.get_state("freeagent:reference") or "{}")
+        accounts = reference.setdefault("bank_accounts", [])
+        kept = [a for a in accounts if a["url"] != account["url"]]
+        reference["bank_accounts"] = [*kept, account]
+        self.db.set_state("freeagent:reference", json.dumps(reference))
+        self._bump()
+
     def _freeagent_accounts(self) -> list[str]:
         try:
             return json.loads(self.db.get_state("freeagent:accounts") or "[]")
@@ -863,12 +939,7 @@ class ReceiptService:
                 "year_end": company.get("first_accounting_year_end") or "",
                 "vat": vat_settings(company),
                 "environment": client.credentials.environment,
-                "bank_accounts": [
-                    {"url": a["url"], "name": a.get("name", ""), "currency": a.get("currency", "GBP"),
-                     "type": a.get("type", ""), "status": a.get("status", "active"),
-                     "is_personal": bool(a.get("is_personal"))}
-                    for a in accounts
-                ],
+                "bank_accounts": [self._bank_line(a) for a in accounts],
                 "categories": [
                     {"url": c["url"], "description": c.get("description", ""),
                      "nominal_code": c.get("nominal_code", ""), "group": c["group"]}
@@ -4244,14 +4315,17 @@ class ReceiptService:
 
     @property
     def mcp_mode(self) -> str:
+        """How far Claude's slider is up: one of mcp_server.LEVELS."""
+        from . import mcp_server
         mode = self.db.get_state("pref:mcp", "off")
-        return mode if mode in ("off", "read", "full") else "off"
+        mode = mcp_server.OLD_LEVELS.get(mode, mode)
+        return mode if mode in mcp_server.LEVELS else "off"
 
     def set_mcp_mode(self, mode: str) -> None:
-        """Settings → Claude: off, read (only what changes nothing) or full."""
+        """Settings → Claude: off, bookkeeper, accountant or admin."""
         from . import mcp_server
-        if mode not in mcp_server.MODES:
-            raise ValueError("mode must be off, read or full")
+        if mode not in mcp_server.LEVELS:
+            raise ValueError("mode must be one of " + ", ".join(mcp_server.LEVELS))
         if mode != "off":
             mcp_server.ensure_key(self.config.data_dir)
         self.db.set_state("pref:mcp", mode)
@@ -4261,6 +4335,8 @@ class ReceiptService:
     def mcp_snapshot(self) -> dict[str, Any]:
         from . import mcp_server
         return {"mode": self.mcp_mode,
+                # "Read only" went when the slider came: say so, rather than a silent Off
+                "was_read_only": self.db.get_state("pref:mcp") == "read",
                 "claude_desktop": mcp_server.claude_desktop_status(),
                 "claude_code": mcp_server.claude_code_command()}
 

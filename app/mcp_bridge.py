@@ -136,7 +136,7 @@ def forward(raw):
                 continue
             if why == "setup":
                 why = ("Receipt Bridge isn't set up for Claude yet: open it, then Settings → Claude, "
-                       "and choose Read only or Full access.")
+                       "and move the slider to Bookkeeper, Accountant or Admin.")
             elif why.startswith("down"):
                 why = "Receipt Bridge isn't running and couldn't be opened. Open it, then try again."
             for msg_id in ids:

@@ -144,6 +144,8 @@ FreeAgent"); links to a single explanation aren't documented.
 | `GET /freeagent/callback` | (FreeAgent's redirect) | not for the UI |
 | `POST /api/freeagent/disconnect` | — | forget the sign-in and the cached data |
 | `POST /api/freeagent/accounts` | `{urls: [...]}` | choose business bank accounts (from `freeagent.bank_accounts`) |
+| `POST /api/freeagent/bank-accounts` | `{name, opening_balance, type: bank\|credit card, currency, bank_name, last_four, is_personal, use_here}` | adds a bank account **in FreeAgent** and (`use_here`) matches receipts to it. Only Claude's Admin tools use it |
+| `POST /api/freeagent/bank-accounts/update` | `{url, name, status: active\|hidden, bank_name, is_personal}` | changes one **in FreeAgent** |
 | `GET /api/freeagent/categories` | — | `[{url, description, nominal_code, group}]`; `group` is `admin_expenses_categories`, `cost_of_sales_categories`, `general_categories` |
 | `POST /api/freeagent/sync` | — | queue a read now |
 
@@ -245,12 +247,12 @@ once (category `updates`, never held for a summary).
 ## Claude (MCP)
 
 Off until Settings → Claude turns it on (`app/mcp_server.py`). `state.claude`
-is `{mode: off|read|full, claude_desktop: {installed, added, current},
+is `{mode: off|bookkeeper|accountant|admin, was_read_only, claude_desktop: {installed, added, current},
 claude_code}` (`claude_code`: the `claude mcp add` command to show).
 
 | Call | Body | Does |
 |---|---|---|
-| `POST /api/settings/mcp` | `{mode}` | off, read (only tools that change nothing; `call_api` GETs only) or full. Turning it on makes the key |
+| `POST /api/settings/mcp` | `{mode}` | the slider: off, bookkeeper, accountant or admin, each including the ones before. Turning it on makes the key. Saved `read` / `full` from 1.2.49 count as off / accountant |
 | `POST /api/settings/mcp/claude-desktop` | — | adds `receipt-bridge` to Claude Desktop's `claude_desktop_config.json` (other entries kept; the old file saved as `.bak`). 400 if that file isn't valid JSON |
 | `POST /api/settings/mcp/new-key` | — | a new key; anything holding the old one is refused |
 
@@ -259,13 +261,17 @@ plain-JSON mode: every answer comes back on its POST; `GET /mcp` is 405). It's
 outside `/api/`, so instead of the per-launch token it needs `Authorization:
 Bearer <key>`, the key in `data/mcp.json` (owner-only, with `url`: where this
 launch listens), and `Content-Type: application/json`; a foreign `Origin` gets
-403, as does any request while it's off. `app/mcp_bridge.py` is what clients
+403. `app/mcp_bridge.py` is what clients
 start: it relays stdio to this endpoint, reading the key each time, and opens
 the app when it isn't running.
 
 Tools that change something call these `/api/` routes in-process, so they get
 the same checks and queueing as the window, and wait for queued work before
-answering. `call_api` reaches any route without a tool of its own, except
-reset, the licence, `/api/settings/mcp…`, installing updates and the Mac file
-pickers.
+answering. Every tool is always listed and says the level it needs
+(`level=` in `@tool`). Called below that, off included, it does nothing and
+answers `{needs_permission, tell_the_user, then}`, not an error, so Claude can
+explain; the same call works once the slider moves. `call_api` reaches any
+route without a tool of its own: those in `BOOKKEEPER_API` as a bookkeeper,
+**any other needs admin**, so add a new everyday route there. Never: reset, the
+licence, `/api/settings/mcp…` and the Mac file pickers.
 

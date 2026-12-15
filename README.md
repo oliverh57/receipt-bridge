@@ -93,11 +93,20 @@ New versions arrive inside the app (**Update now**).
    lets Claude Desktop or Claude Code use Receipt Bridge to answer
    questions about your books and check them: what's missing in a month,
    whether a VAT claim matches its receipt, what a payment was for.
-   **Read only** lets it look at receipts (the text already read on this
-   Mac first, the photo or PDF only when it needs it), Bank Feed, your
-   email and FreeAgent (profit and loss, invoices, bills, VAT returns),
-   changing nothing. **Full access** also lets it do anything the window
-   can: correct and file receipts, explain and approve payments, undo.
+   A slider says how far it may go, each level including the ones before:
+   - **Off**: nothing.
+   - **Bookkeeper**: receipts (the text already read on this Mac first, the
+     photo or PDF only when it needs it), Bank Feed and your email. It can
+     correct, link and file receipts, explain and approve payments, undo.
+   - **Accountant**: also reads anything in FreeAgent: profit and loss,
+     invoices, VAT, tax returns, past years side by side.
+   - **Admin**: also the settings, the FreeAgent and Gmail connections, bank
+     accounts (adding one to FreeAgent included), the VAT scheme, email
+     rules and the receipt folder, with checks that say what's wrong. For
+     getting set up, or helping someone who's stuck; turn it down after.
+
+   If something needs a higher level, Claude says which and how to allow it,
+   and carries on once you have. It can never move the slider itself.
    **Add to Claude Desktop** sets Claude Desktop up (then quit and reopen
    it); for Claude Code, copy the command shown there into Terminal. Claude
    opens Receipt Bridge when it needs it. When the Mac wasn't sure of a
@@ -107,7 +116,8 @@ New versions arrive inside the app (**Update now**).
    company's corporation tax and final accounts), what's due when, and a
    year's figures: profit, every category's total, capital assets, the
    balance sheet. Claude Desktop also offers ready-made prompts:
-   *check_unsure_receipts*, *tax_review*, *audit_period* and *vat_check*.
+   *set_up_receipt_bridge*, *fix_a_problem*, *check_unsure_receipts*,
+   *tax_review*, *audit_period* and *vat_check*.
 
 **Settings → About** (also the app menu's *About Receipt Bridge*) shows the
 version, whether the licence file is installed, where your data is kept, the
@@ -214,6 +224,7 @@ app/
   receipt_reader.py / receipt_text.py   on-device OCR (Swift helper) and the reading rules
   freeagent.py      FreeAgent OAuth and API (writes only when the filer allows)
   mcp_server.py     Claude's way in (MCP): tools over the local API, Settings → Claude
+  mcp_admin.py      Claude's Admin level: settings, connections, bank accounts, what's wrong
   mcp_bridge.py     what Claude Desktop / Code start: relays stdio to the app's /mcp
   matcher.py        receipt ↔ bank transaction
   filer.py          filing, VAT splits, recovery, undo

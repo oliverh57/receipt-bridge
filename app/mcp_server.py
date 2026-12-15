@@ -5,7 +5,7 @@ Protocol on `POST /mcp` (JSON-RPC 2.0, the "streamable HTTP" transport in
 plain-JSON mode), and `app/mcp_bridge.py` relays a stdio client — Claude
 Desktop, Claude Code — to it. Claude can then look through receipts, the bank
 statement and FreeAgent to audit, check and answer questions about the books,
-and (with full access) do anything the window can do.
+keep them, and (at the top level) set the app up.
 
 How it stays honest with the UI. Every tool that changes something calls the
 app's own `/api/` routes in-process (see `_Api`), so it gets exactly the
@@ -15,10 +15,26 @@ Reading tools shape the answers for a model: the cheap text read on this Mac
 first (`get_receipt_text`), the picture only when it's worth it
 (`get_receipt_image`).
 
-Access. Three settings: off (the endpoint refuses everything), read only
-(only tools that change nothing are listed or run; `call_api` only GETs), and
-full. Requests need the key in `data/mcp.json`, which only this Mac's user
-can read, and a JSON content type, so a web page can't drive it.
+Access. A slider, each level including the ones before it (`LEVELS`):
+
+- off: nothing is read or done.
+- bookkeeper: the day's work. Receipts, the bank feed, emails; filing,
+  linking, approving, undoing. No accounts, tax or anything else read
+  straight from FreeAgent, and no settings.
+- accountant: also reads anything in FreeAgent (profit, tax returns, past
+  years). It changes nothing more than a bookkeeper.
+- admin: also every setting, the connections, the bank accounts and a check
+  of what's wrong, for first-run setup and troubleshooting.
+
+Each tool needs one level. Every tool is always listed, saying which; calling
+one that's above the slider runs nothing and answers with what to tell the
+user (`_needs_permission`), so Claude explains instead of giving up, and the
+same call works as soon as they move it, with no reconnecting. `call_api`
+would be a way round that, so each route has a level too, and one that isn't
+listed (`BOOKKEEPER_API`) needs admin: a new route is never exposed lower
+down by being forgotten. Nothing here can change the level.
+Requests need the key in `data/mcp.json`, which only this Mac's user can
+read, and a JSON content type, so a web page can't drive it.
 """
 
 from __future__ import annotations
@@ -43,21 +59,85 @@ log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = Path(__file__).resolve().parent / "mcp_bridge.py"
 
-MODES = ("off", "read", "full")
+LEVELS = ("off", "bookkeeper", "accountant", "admin")        # the slider, in order
+LEVEL_NAMES = {"off": "Off", "bookkeeper": "Bookkeeper", "accountant": "Accountant", "admin": "Admin"}
+LEVEL_ABOUT = {
+    "bookkeeper": "receipts, the bank feed and emails, and filing them",
+    "accountant": "reading anything in FreeAgent: profit, tax returns, past years",
+    "admin": "Receipt Bridge's settings, connections, bank accounts and email rules",
+}
+# 1.2.48 and 1.2.49 had read / full. Nobody gets more than they chose: read
+# only could change nothing and every level now can, so it's chosen again;
+# full becomes Accountant (Admin is new, so turned on by hand).
+OLD_LEVELS = {"read": "off", "full": "accountant"}
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "receipt-bridge"
 
-# Never reachable through call_api: what would wipe the app, change Claude's
-# own access, install code, or open a dialog on the Mac that nobody is
-# looking at (the request would hang until someone answered it).
+# Never reachable through call_api, at any level: what would wipe the app,
+# change Claude's own access, swap the app's keys, or open a dialog on the Mac
+# that nobody is looking at (the request would hang until it was answered).
 BLOCKED_API = (
-    re.compile(r"^/api/reset$"),
+    re.compile(r"^/api/reset"),
     re.compile(r"^/api/licence"),
     re.compile(r"^/api/settings/mcp"),
-    re.compile(r"^/api/updates/install$"),
     re.compile(r"/choose(-folder)?$"),
     re.compile(r"^/api/statement/add-file$"),
 )
+
+# What call_api may use as a bookkeeper (and an accountant: FreeAgent's
+# accounts aren't behind any /api/ route). Everything else needs admin.
+BOOKKEEPER_API = tuple((method, re.compile(path)) for method, path in (
+    ("GET", r"/api/state"),
+    ("GET", r"/api/about(/licence)?"),
+    ("GET", r"/api/receipts"),
+    ("GET", r"/api/receipts/\d+/(page/\d+|original|pdf)"),
+    ("POST", r"/api/receipts/\d+/(fields|payment|remove-from-payment|retry|download|tidy|unfile|update-claim)"),
+    ("POST", r"/api/receipts/(status|file|unfile)"),
+    ("GET", r"/api/supplier-names"),
+    ("GET", r"/api/suppliers(/[\w-]+)?"),
+    ("GET", r"/api/emails(/[\w-]+(/pdf|/supplier-receipt)?)?"),
+    ("POST", r"/api/emails/(known|rules|ignore)"),
+    ("POST", r"/api/emails/[\w-]+/(add|supplier-receipt)"),
+    ("GET", r"/api/statement(/tfl-preview)?"),
+    ("POST", r"/api/statement/(payment|explain|payment-reset|update-explanation|approve|remove-explanation"
+             r"|unexplain|no-receipt|use-suggestion|tfl-receipt|find-emails)"),
+    ("GET", r"/api/tfl/stations"),
+    ("GET", r"/api/freeagent/categories"),
+    ("POST", r"/api/freeagent/sync"),
+    ("POST", r"/api/(check-now|scan|export|reveal)"),
+))
+
+
+def api_level(method: str, path: str) -> str:
+    """The lowest level that may call this route through call_api."""
+    return ("bookkeeper" if any(m == method and p.fullmatch(path) for m, p in BOOKKEEPER_API) else "admin")
+
+
+def allows(level: str, needed: str) -> bool:
+    return LEVELS.index(level) >= LEVELS.index(needed) > 0
+
+
+class NeedsPermission(Exception):
+    """Something above the slider: explained to the user, not an error."""
+
+    def __init__(self, needed: str):
+        super().__init__(needed)
+        self.needed = needed
+
+
+def _needs_permission(needed: str, level: str) -> dict[str, Any]:
+    name = LEVEL_NAMES[needed]
+    return {
+        "needs_permission": name,
+        "permission_now": LEVEL_NAMES[level],
+        "nothing_was_done": True,
+        "tell_the_user": (f"This needs the {name} permission ({LEVEL_ABOUT[needed]}). To allow it, open Receipt "
+                          f"Bridge → Settings → Claude and move the slider to {name}."),
+        "then": ("Explain that in your own words and offer to carry on. Once they've moved it, make the same call "
+                 "again: it works straight away, with nothing to reconnect. Meanwhile, help with whatever their "
+                 "current permission covers."),
+    }
+
 
 MAX_TEXT = 60_000          # characters of JSON or text in one answer
 IMAGE_EDGE = 1568          # longest side of a picture sent to Claude (its own limit)
@@ -85,13 +165,6 @@ look at the receipt with get_receipt_image and decide from the picture. \
 list_unsure_receipts lists every receipt the Mac wasn't sure about. With the \
 user's go-ahead, update_receipt fixes what you found (and `checked: true` \
 settles the doubts).
-- Tax: get_tax_returns for returns, what's due and when (self assessment, \
-VAT with its box figures, corporation tax and final accounts for a company); \
-get_tax_year for a year's figures (profit, every category's total, capital \
-assets, balance sheet, VAT, payroll). freeagent_get reads anything else in \
-FreeAgent and never changes it. You aren't the user's accountant: give \
-reasoning and figures, say what to confirm with them, and don't present \
-estimates as FreeAgent's figures.
 - Amounts are in the receipt's currency; payments are in the bank account's \
 (GBP). Money out is negative on the statement.
 - Changes (filing, explaining, editing a receipt) are real accounting entries \
@@ -99,6 +172,39 @@ in FreeAgent. Say what you'll change and get the user's go-ahead first, \
 unless they asked for exactly that. Most have an undo (unfile_receipts, \
 undo_payment_explanation). Slow work is queued; tools that queue wait for it \
 and report how it went.
+- Permissions: the user sets a slider in Receipt Bridge → Settings → Claude. \
+Bookkeeper: receipts, the bank feed, emails and filing. Accountant: also \
+reading anything in FreeAgent. Admin: also the app's settings, connections, \
+bank accounts and email rules. get_overview's `claude_access` says where it \
+is. Every tool is listed whatever the slider says. When something needs more \
+you get `needs_permission`: don't just refuse. Explain what moving the slider \
+would allow and how to do it, then try again when they have. Only the user \
+can move it. Don't work round it, e.g. by estimating a year's profit from \
+receipts.
+
+With the Accountant permission:
+- Tax: get_tax_returns for returns, what's due and when (self assessment, \
+VAT with its box figures, corporation tax and final accounts for a company); \
+get_tax_year for a year's figures (profit, every category's total, capital \
+assets, balance sheet, VAT, payroll); compare_tax_years puts years side by \
+side. freeagent_get reads anything else in FreeAgent and never changes it. \
+You aren't the user's accountant: give reasoning and figures, say what to \
+confirm with them, and don't present estimates as FreeAgent's figures.
+
+With the Admin permission (first-run setup, or finding out what's wrong, \
+perhaps for someone who isn't technical):
+- Start with check_setup: what's wrong and how to fix it. check_receipt_folder \
+is for photos that don't arrive (iCloud Drive, Google Drive…); get_app_log \
+has the detail behind an error; get_settings shows every setting.
+- Say what you'll change and what it was before, and get a go-ahead. Go one \
+step at a time, then check again. Disconnecting FreeAgent forgets which bank \
+accounts were chosen.
+- Signing in to FreeAgent or Google, and any password or code, is the \
+user's to do in their browser: the connect tools only open the page. Never \
+ask for a password, a bank account number or a sort code.
+- FreeAgent can't change the company's own details, VAT registration or bank \
+feeds from here: say where they are in FreeAgent instead.
+- When setup is done, suggest moving the slider back down.
 """
 
 
@@ -284,7 +390,9 @@ Handler = Callable[["McpServer", dict[str, Any]], Awaitable[Any]]
 class Tool:
     def __init__(self, name: str, description: str, properties: dict[str, Any] | None = None,
                  required: list[str] | None = None, *, read_only: bool, destructive: bool = False,
-                 handler: Handler):
+                 level: str = "bookkeeper", handler: Handler):
+        assert level in LEVELS[1:]
+        self.level = level
         self.name = name
         self.description = description
         self.schema = {"type": "object", "properties": properties or {}, "additionalProperties": False}
@@ -298,7 +406,8 @@ class Tool:
         return {
             "name": self.name,
             "title": self.name.replace("_", " ").capitalize(),
-            "description": self.description,
+            "description": self.description + (
+                "" if self.level == "bookkeeper" else f" Needs the {LEVEL_NAMES[self.level]} permission."),
             "inputSchema": self.schema,
             "annotations": {
                 "readOnlyHint": self.read_only,
@@ -338,9 +447,11 @@ TOOLS: dict[str, Tool] = {}
 
 
 def tool(name: str, description: str, properties: dict[str, Any] | None = None,
-         required: list[str] | None = None, *, read_only: bool, destructive: bool = False):
+         required: list[str] | None = None, *, read_only: bool, destructive: bool = False,
+         level: str = "bookkeeper"):
+    """Registers a tool. `level`: the lowest level that has it."""
     def register(fn: Handler) -> Handler:
-        TOOLS[name] = Tool(name, description, properties, required,
+        TOOLS[name] = Tool(name, description, properties, required, level=level,
                            read_only=read_only, destructive=destructive, handler=fn)
         return fn
     return register
@@ -432,10 +543,11 @@ async def _fa_or_note(server: "McpServer", notes: list[str], label: str, path: s
 async def _company(server: "McpServer") -> dict[str, Any]:
     cached = getattr(server, "_company_cache", None)
     now = asyncio.get_running_loop().time()
-    if cached and now - cached[0] < COMPANY_TTL:
+    which = server.service.db.get_state("freeagent:company")     # another one may have been connected
+    if cached and now - cached[0] < COMPANY_TTL and cached[2] == which:
         return cached[1]
     company = (await _fa(server, "company")).get("company") or {}
-    server._company_cache = (now, company)
+    server._company_cache = (now, company, which)
     return company
 
 
@@ -487,7 +599,7 @@ async def _overview(server: "McpServer", args: dict[str, Any]) -> Any:
         "queued": s.get("queued"), "last_outcome": s.get("outcome"),
         "tfl_receipts": s.get("tfl_receipts"), "auto_scan": s.get("auto_scan"),
         "version": (s.get("update") or {}).get("current"),
-        "claude_access": server.mode,
+        "claude_access": LEVEL_NAMES[server.mode],
     })
 
 
@@ -729,7 +841,7 @@ def _statement_row(r: dict[str, Any]) -> dict[str, Any]:
       "FreeAgent's own approval; `freeagent_explanation` is how FreeAgent explains it (category, VAT). "
       "`period`: a month YYYY-MM (default this month), an accounting year or any range "
       "YYYY-MM-DD..YYYY-MM-DD, or all. `show`: all, todo (needs approving) or done. `search` matches the "
-      "statement line, supplier, amount or date. Money in isn't listed: use freeagent_get for it.",
+      "statement line, supplier, amount or date. Money in isn't listed (freeagent_get has it, as an Accountant).",
       {"period": _s("YYYY-MM, YYYY-MM-DD..YYYY-MM-DD or all"),
        "account": _s("A bank account's FreeAgent URL (default: the first one chosen in the app)"),
        "show": _s("all, todo or done", enum=["all", "todo", "done"]),
@@ -778,7 +890,7 @@ async def _categories(server: "McpServer", args: dict[str, Any]) -> Any:
       {"path": _s("API path after /v2/, or a full https://api.freeagent.com/v2/… URL"),
        "params": {"type": "object", "description": "Query parameters", "additionalProperties": True},
        "all_pages": {"type": "boolean", "description": "Follow every page of a list (up to 5,000 items)"}},
-      ["path"], read_only=True)
+      ["path"], read_only=True, level="accountant")
 async def _freeagent_get(server: "McpServer", args: dict[str, Any]) -> Any:
     path = str(args["path"]).strip()
     if path.startswith("http"):
@@ -858,7 +970,7 @@ async def _vat_with_boxes(server: "McpServer", notes: list[str], returns: list[d
       {"kind": _s("all (default), self_assessment, vat, corporation_tax or final_accounts",
                   enum=["all", *TAX_KINDS]),
        "period_ends_on": _DATE},
-      read_only=True)
+      read_only=True, level="accountant")
 async def _tax_returns(server: "McpServer", args: dict[str, Any]) -> Any:
     company = await _company(server)
     kind = args.get("kind") or "all"
@@ -979,7 +1091,7 @@ def _months(start: str, end: str) -> list[tuple[str, str]]:
       "`year`: 2026/27, a date inside it, last or current (default; to date). `by_month: true` adds "
       "income and expenses month by month.",
       {"year": _s("e.g. 2026/27, last, current"), "by_month": {"type": "boolean"}},
-      read_only=True)
+      read_only=True, level="accountant")
 async def _tax_year(server: "McpServer", args: dict[str, Any]) -> Any:
     company = await _company(server)
     period = _year(company, args.get("year") or "")
@@ -1075,6 +1187,45 @@ async def _tax_year(server: "McpServer", args: dict[str, Any]) -> Any:
     if notes:
         out["not_available"] = notes
     return _compact(out)
+
+
+@tool("compare_tax_years",
+      "Accounting years side by side from FreeAgent: each one's profit and loss, and every income and "
+      "expense category's total per year, to see what changed. `years`: e.g. [\"2025/26\", \"2026/27\"]; left "
+      "out, last year and this one. The current year is only up to today, and says so.",
+      {"years": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6}},
+      read_only=True, level="accountant")
+async def _compare_years(server: "McpServer", args: dict[str, Any]) -> Any:
+    company = await _company(server)
+    periods = {p["starts_on"]: p for p in (_year(company, y) for y in args.get("years") or ["last", "current"])}
+    if len(periods) < 2:
+        raise ToolError("Name two or more different years")
+    today, notes = date.today().isoformat(), []
+    years: list[dict[str, Any]] = []
+    categories: dict[tuple[str, str], dict[str, Any]] = {}
+
+    async def one(p: dict[str, str]) -> None:
+        to = min(p["ends_on"], today)
+        label = f"{p['starts_on'][:4]}/{p['ends_on'][2:4]}"
+        span = {"from_date": p["starts_on"], "to_date": to}
+        pnl, trial = await asyncio.gather(
+            _fa_or_note(server, notes, f"Profit and loss {label}", "accounting/profit_and_loss/summary", span),
+            _fa_or_note(server, notes, f"Trial balance {label}", "accounting/trial_balance/summary", span))
+        years.append({"year": label, "from": p["starts_on"], "figures_to": to, "complete": to == p["ends_on"],
+                      "profit_and_loss": (pnl or {}).get("profit_and_loss_summary")})
+        for line in (trial or {}).get("trial_balance_summary") or []:
+            code = str(line.get("display_nominal_code") or line.get("nominal_code") or "")
+            total = round(float(line.get("total") or 0), 2)
+            if total and _section(code) != "balance_sheet":
+                row = categories.setdefault((code, line.get("name") or ""), {
+                    "code": code, "name": line.get("name"), "kind": _section(code), "totals": {}})
+                row["totals"][label] = total
+
+    await asyncio.gather(*(one(p) for p in periods.values()))
+    return _compact({"years": sorted(years, key=lambda y: y["from"]),
+                     "by_category": [categories[k] for k in sorted(categories)],
+                     "note": "Category totals: debits (costs) positive, credits (income) negative.",
+                     "not_available": notes})
 
 
 # email -----------------------------------------------------------------------
@@ -1393,9 +1544,9 @@ async def _export(server: "McpServer", args: dict[str, Any]) -> Any:
 
 @tool("call_api",
       "Anything else the app's window can do, through its local API (documented in the app's "
-      "docs/API.md): e.g. GET /api/statement/tfl-preview, POST /api/settings, the supplier-rule builder "
-      "(/api/suppliers/…), Gmail accounts, folders. Read-only access allows GET only. A few routes are "
-      "kept from Claude: reset, the licence, Claude's own access, installing updates, and Mac file pickers.",
+      "docs/API.md): e.g. GET /api/statement/tfl-preview, POST /api/receipts/12/tidy. Use a tool of its "
+      "own when there is one. Settings, connections, folders and supplier rules need the Admin level. A "
+      "few routes are never Claude's: reset, the licence, Claude's own access, and Mac file pickers.",
       {"method": _s("GET or POST", enum=["GET", "POST"]), "path": _s("e.g. /api/state"),
        "query": {"type": "object", "additionalProperties": True}, "body": {}},
       ["method", "path"], read_only=False)
@@ -1405,8 +1556,9 @@ async def _call_api(server: "McpServer", args: dict[str, Any]) -> Any:
         raise ToolError("Only the app's /api/ routes")
     if any(p.search(path) for p in BLOCKED_API):
         raise ToolError("That one is kept from Claude: do it in the app's window")
-    if method != "GET" and server.mode != "full":
-        raise ToolError("Claude has read-only access: change it in Receipt Bridge → Settings → Claude")
+    needed = api_level(method, path)
+    if not allows(server.mode, needed):
+        raise NeedsPermission(needed)
     status, headers, data = await server.api.request(method, path, args.get("query"), args.get("body"))
     kind = headers.get("content-type", "")
     if status >= 400:
@@ -1422,13 +1574,24 @@ async def _call_api(server: "McpServer", args: dict[str, Any]) -> Any:
     return {"content_type": kind, "bytes": len(data)}
 
 
-# call_api is read-only-safe for GETs, so it's listed in both modes and checks itself
-_BOTH_MODES = {"call_api"}
-
-
 # ---- prompts ----------------------------------------------------------------
 
 PROMPTS = {
+    "set_up_receipt_bridge": {
+        "description": "Set Receipt Bridge up from the start, or for a new company or bank account, step by step.",
+        "arguments": [],
+        "text": ("Help me set up Receipt Bridge. Run check_setup, tell me in plain words what's done and what isn't, "
+                 "then take me through what's left one step at a time: FreeAgent and the right company, the bank "
+                 "accounts, the VAT scheme, the folder my receipt photos sync to, Gmail and email rules. Check each "
+                 "step worked before the next, and ask before changing anything."),
+    },
+    "fix_a_problem": {
+        "description": "Something in Receipt Bridge isn't working (photos, payments or emails not arriving…): find out why.",
+        "arguments": [{"name": "problem", "description": "What's going wrong", "required": False}],
+        "text": ("Something isn't right with Receipt Bridge: {problem}. Use check_setup, then check_receipt_folder if "
+                 "photos aren't arriving, test_email_rule if a supplier's emails aren't, and get_app_log for the "
+                 "detail. Tell me what's wrong and the fix in plain words, and ask before changing anything."),
+    },
     "check_unsure_receipts": {
         "description": "Go through the receipts the Mac wasn't sure about, checking each against its picture.",
         "arguments": [],
@@ -1487,10 +1650,6 @@ class McpServer:
     def key(self) -> str | None:
         return read_settings(self.service.config.data_dir).get("key")
 
-    def tools(self) -> list[Tool]:
-        full = self.mode == "full"
-        return [t for t in TOOLS.values() if full or t.read_only or t.name in _BOTH_MODES]
-
     async def wait(self, seconds: float) -> bool:
         """Until the worker has nothing queued or running; False if it still has."""
         loop = asyncio.get_running_loop()
@@ -1535,16 +1694,14 @@ class McpServer:
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                 "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "title": "Receipt Bridge", "version": VERSION},
-                "instructions": INSTRUCTIONS + (
-                    "\nAccess is READ ONLY: only tools that change nothing are available. The user can "
-                    "allow changes in Receipt Bridge → Settings → Claude." if self.mode == "read" else ""),
+                "instructions": INSTRUCTIONS,
             }
         if method.startswith("notifications/"):
             return None
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": [t.listing() for t in self.tools()]}
+            return {"tools": [t.listing() for t in TOOLS.values()]}
         if method == "tools/call":
             return await self.call_tool(params.get("name", ""), params.get("arguments") or {})
         if method == "prompts/list":
@@ -1557,7 +1714,8 @@ class McpServer:
             args = params.get("arguments") or {}
             return {"description": prompt["description"], "messages": [{
                 "role": "user", "content": {"type": "text", "text": prompt["text"].format(
-                    period=args.get("period") or "this month", year=args.get("year") or "this year")}}]}
+                    period=args.get("period") or "this month", year=args.get("year") or "this year",
+                    problem=args.get("problem") or "(ask me what's happening)")}}]}
         if method in ("resources/list", "resources/templates/list"):
             return {"resources": []} if method == "resources/list" else {"resourceTemplates": []}
         raise _RpcError(-32601, f"Method not found: {method}")
@@ -1566,9 +1724,8 @@ class McpServer:
         found = TOOLS.get(name)
         if found is None:
             raise _RpcError(-32602, f"Unknown tool: {name}")
-        if found not in self.tools():
-            return _text_result("Claude has read-only access to Receipt Bridge, so it can't do that. The "
-                                "user can allow changes in Receipt Bridge → Settings → Claude.", error=True)
+        if not allows(self.mode, found.level):
+            return _text_result(json.dumps(_needs_permission(found.level, self.mode), ensure_ascii=False))
         missing = [k for k in found.schema.get("required", []) if k not in arguments]
         if missing:
             return _text_result(f"Missing: {', '.join(missing)}", error=True)
@@ -1576,6 +1733,8 @@ class McpServer:
             log.info("claude: %s %s", name, json.dumps(arguments)[:300])
         try:
             value = await found.handler(self, arguments)
+        except NeedsPermission as exc:
+            return _text_result(json.dumps(_needs_permission(exc.needed, self.mode), ensure_ascii=False))
         except ToolError as exc:
             return _text_result(str(exc), error=True)
         except ApiError as exc:
@@ -1618,9 +1777,12 @@ def _text_result(text: str, error: bool = False) -> dict[str, Any]:
     return out
 
 
-def tool_names(read_only: bool | None = None) -> list[str]:
-    return [t.name for t in TOOLS.values() if read_only is None or t.read_only == read_only]
+from . import mcp_admin  # noqa: E402,F401  (registers the Admin tools)
 
 
-__all__ = ["McpServer", "MODES", "TOOLS", "ensure_key", "publish_url", "read_settings",
+def tool_names(level: str = "admin") -> list[str]:
+    return [t.name for t in TOOLS.values() if allows(level, t.level)]
+
+
+__all__ = ["McpServer", "LEVELS", "TOOLS", "ensure_key", "publish_url", "read_settings",
            "bridge_command", "claude_code_command", "claude_desktop_status", "add_to_claude_desktop"]

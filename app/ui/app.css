@@ -285,6 +285,31 @@ details.log pre {
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .claude-cmd { display: block; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--hover); word-break: break-all; user-select: text; -webkit-user-select: text; }
 
+/* Claude's slider: four stops; the knob's centre sits over each name */
+.claude-slider { --knob: 18px; margin: 14px 0 4px; max-width: 520px; }
+.claude-slider input {
+  -webkit-appearance: none; appearance: none; display: block; height: var(--knob); margin: 0 calc(12.5% - var(--knob) / 2);
+  width: calc(75% + var(--knob)); background: none; cursor: default;
+}
+.claude-slider input::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 2px;
+  background: linear-gradient(to right, var(--accent) calc(var(--at) * 100% / 3), var(--line) calc(var(--at) * 100% / 3));
+}
+.claude-slider input::-webkit-slider-thumb {
+  -webkit-appearance: none; width: var(--knob); height: var(--knob); margin-top: -7px; border-radius: 50%;
+  background: #fff; border: 0.5px solid rgba(0,0,0,0.18); box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+}
+.claude-slider input:focus { outline: none; }
+.claude-slider input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--accent); }
+.claude-stops { display: grid; grid-template-columns: repeat(4, 1fr); margin-top: 4px; }
+.claude-stops button { border: 0; background: none; padding: 2px 0; font-size: 12px; color: var(--muted); cursor: default; }
+.claude-stops button.on { color: var(--ink); font-weight: 600; }
+.claude-levels { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 8px; }
+.claude-levels li { display: grid; grid-template-columns: 92px 1fr; gap: 10px; color: var(--muted); opacity: 0.7; }
+.claude-levels li.on { opacity: 1; }
+.claude-levels li.on b { color: var(--ink); }
+.claude-levels .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
 /* ---- toast ----------------------------------------------------------- */
 
 .toast {

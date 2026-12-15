@@ -166,12 +166,15 @@ def create_app(service: ReceiptService) -> FastAPI:
 
     @app.post("/mcp")
     async def mcp_endpoint(request: Request) -> Response:
-        if mcp.mode == "off":
-            return JSONResponse({"error": "Claude access is off: turn it on in Receipt Bridge → Settings → Claude"},
-                                status_code=403)
+        # With the key but the slider at Off, a client still connects and sees
+        # what the tools are; every call answers only how to turn it on. So
+        # Claude can explain, and it works without reconnecting once it's on.
         key = mcp.key()
         supplied = request.headers.get("authorization") or ""
         if not key or not secrets.compare_digest(supplied.encode(), f"Bearer {key}".encode()):
+            if mcp.mode == "off":
+                return JSONResponse({"error": "Claude access is off: turn it on in Receipt Bridge → Settings → Claude"},
+                                    status_code=403)
             return JSONResponse({"error": "wrong or missing key"}, status_code=401)
         origin = request.headers.get("origin")
         if origin and re.sub(r"^https?://", "", origin).rsplit(":", 1)[0] not in LOCAL_HOSTS:
@@ -568,6 +571,28 @@ def create_app(service: ReceiptService) -> FastAPI:
             raise HTTPException(400, "urls must be a list")
         service.set_freeagent_accounts(urls)
         return {"ok": True}
+
+    # Adding or changing an account in FreeAgent itself (Claude's Admin tools;
+    # the window has no form for it). They wait for FreeAgent's answer.
+
+    @app.post("/api/freeagent/bank-accounts")
+    def freeagent_bank_add(body: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(body.get("opening_balance"), bool) or not isinstance(body.get("opening_balance"), (int, float)):
+            raise HTTPException(400, "opening_balance is a number")
+        try:
+            return service.add_bank_account(
+                str(body.get("name") or ""), body["opening_balance"], str(body.get("type") or "bank"),
+                str(body.get("currency") or "GBP"), str(body.get("bank_name") or ""), str(body.get("last_four") or ""),
+                body.get("is_personal") is True, body.get("use_here") is True)
+        except (ValueError, FreeAgentError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/freeagent/bank-accounts/update")
+    def freeagent_bank_update(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return service.update_bank_account(str(body.get("url") or ""), body)
+        except (ValueError, FreeAgentError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/freeagent/categories")
     def freeagent_categories() -> list[dict[str, Any]]:
